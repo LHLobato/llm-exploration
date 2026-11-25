@@ -55,7 +55,10 @@ class _MockWhoisCollector:
         self._features = features
 
     async def collect(
-        self, registered_domain: str, resolved_ips: list[str] | None = None
+        self,
+        registered_domain: str,
+        resolved_ips: list[str] | None = None,
+        domain: str | None = None,
     ) -> WhoisAndRiskResult:
         return WhoisAndRiskResult(
             features=dict(self._features),
@@ -210,13 +213,57 @@ def test_end_to_end_domain_analysis_service_caching_and_audit() -> None:
         with pytest.raises(NotFoundError):
             await service.get_analysis_by_id("00000000-0000-0000-0000-000000000000", auth_ctx=auth_ctx)
 
-        # Domínio inválido (URL com protocolo) -> 400 InvalidDomainError
+        # URL com protocolo e caminho -> extrai o domínio automaticamente (clean_domain + remove_www_prefix) e bate no cache
+        res_url = await service.analyze_domain("https://www.fr7ehgd.duckdns.org/login", auth_ctx=auth_ctx)
+        assert res_url["domain"] == "fr7ehgd.duckdns.org"
+        assert res_url["cached"] is True
+
+        # Domínio inválido (IP literal) -> 400 InvalidDomainError
         with pytest.raises(InvalidDomainError):
-            await service.analyze_domain("https://fr7ehgd.duckdns.org/login", auth_ctx=auth_ctx)
+            await service.analyze_domain("192.168.1.1", auth_ctx=auth_ctx)
 
         # Verifica auditoria em /v1/usage
         usage = await keys.get_usage_summary(profile)
-        assert usage["quota"]["used_today"] == 2
-        assert len(usage["history"]) == 2
+        assert usage["quota"]["used_today"] == 3
+        assert len(usage["history"]) == 3
 
     asyncio.run(scenario())
+
+
+def test_default_settings_point_to_models_dir_and_load_tabular_hgb() -> None:
+    from app.core.config import Settings
+
+    cfg = Settings()
+    assert cfg.cnn_checkpoint.is_file()
+    assert cfg.mlp_checkpoint.is_file()
+    assert cfg.llm_checkpoint.exists()
+    assert cfg.tabular_scaler_path.is_file()
+    assert cfg.meta_model_path.is_file()
+
+    ensemble = Domain_Ensemble.from_settings(cfg)
+    ensemble.load_models()
+    assert ensemble.tab_model is not None
+    assert hasattr(ensemble.tab_model, "predict_proba")
+    weights = ensemble.get_meta_weights()
+    assert weights == {
+        "vision_cnn": 1.2528,
+        "text_llm": 3.6497,
+        "tabular_mlp": 2.3501,
+        "intercept": -3.5064,
+    }
+
+
+def test_verified_root_subdomains_and_multi_tenant_exclusion() -> None:
+    from app.pipeline.constants import is_public_multi_tenant_domain, is_verified_benign_root
+
+    # Abordagem 3: subdomínios corporativos verificados (ex.: gemini.google.com e music.youtube.com)
+    assert is_verified_benign_root("gemini.google.com", "google.com") is True
+    assert is_verified_benign_root("music.youtube.com", "youtube.com") is True
+    assert is_verified_benign_root("portal.mec.gov.br", "mec.gov.br") is True
+
+    # Provedores multi-tenant / DDNS nunca entram na allowlist
+    assert is_public_multi_tenant_domain("fr7ehgd.duckdns.org", "duckdns.org") is True
+    assert is_verified_benign_root("fr7ehgd.duckdns.org", "duckdns.org") is False
+    assert is_verified_benign_root("phishing-login.github.io", "github.io") is False
+
+

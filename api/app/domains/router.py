@@ -30,15 +30,17 @@ async def analyze_domain(
     - Exige `X-API-Key: dmd_...` (`curl`/clientes externos) ou `Authorization: Bearer <jwt>` (interface web).
     """
     if not isinstance(payload, dict) or "domain" not in payload:
-        raise InvalidDomainError("O corpo da requisição deve conter apenas o campo 'domain'.")
-    extra_keys = set(payload.keys()) - {"domain"}
+        raise InvalidDomainError("O corpo da requisição deve conter o campo 'domain'.")
+    extra_keys = set(payload.keys()) - {"domain", "bypass_cache"}
     if extra_keys:
         raise InvalidDomainError(
-            "A requisição aceita exclusivamente o nome do domínio no campo 'domain'."
+            "A requisição aceita apenas 'domain' (e opcionalmente 'bypass_cache')."
         )
+    bypass_cache = bool(payload.get("bypass_cache", False))
     return await service.analyze_domain(
         raw_domain=str(payload.get("domain", "")),
         auth_ctx=auth_ctx,
+        bypass_cache=bypass_cache,
     )
 
 

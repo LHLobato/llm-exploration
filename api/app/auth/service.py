@@ -169,6 +169,8 @@ class AuthService:
         return self._dev_otp_outbox.get(email.strip().lower())
 
     def _generate_and_store_otp(self, email: str, flow: str) -> str:
+        import logging
+
         norm_email = email.strip().lower()
         code = f"{secrets.randbelow(1_000_000):06d}"
         now_ts = time.time()
@@ -184,7 +186,85 @@ class AuthService:
             consumed=False,
         )
         self._dev_otp_outbox[norm_email] = code
+        if self._settings.environment.lower() != "production":
+            logging.getLogger(__name__).info(
+                "[DEV OTP] flow=%s email=%s code=%s", flow, norm_email, code
+            )
         return code
+
+    def _send_smtp_otp_sync(self, email: str, code: str, flow: str) -> bool:
+        """Envia o código OTP de 6 dígitos por SMTP (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD` no `.env`)."""
+        host = (getattr(self._settings, "smtp_host", None) or "").strip()
+        user = (getattr(self._settings, "smtp_user", None) or "").strip()
+        password = (getattr(self._settings, "smtp_password", None) or "").replace(" ", "").strip()
+        if not host or not user or not password:
+            return False
+
+        import smtplib
+        from email.message import EmailMessage
+
+        flow_labels = {
+            "signup": "Confirmação de Cadastro",
+            "login": "Login em 2 Etapas",
+            "reset": "Recuperação de Senha",
+        }
+        flow_title = flow_labels.get(flow, "Verificação de Segurança")
+
+        msg = EmailMessage()
+        msg["Subject"] = f"[Domain Detection API] Código OTP ({flow_title}): {code}"
+        from_addr = (getattr(self._settings, "smtp_from_email", None) or "").strip() or user
+        msg["From"] = from_addr
+        msg["To"] = email
+        msg.set_content(
+            f"Olá,\n\n"
+            f"Seu código OTP de 6 dígitos para {flow_title} na Domain Detection API é:\n\n"
+            f"    {code}\n\n"
+            f"Este código expira em {self.OTP_TTL_SECONDS // 60} minutos.\n"
+        )
+        msg.add_alternative(
+            f"""
+            <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;">
+              <h2 style="color: #0f172a; margin-top: 0;">Domain Detection API</h2>
+              <p style="color: #334155; font-size: 15px;">Seu código de verificação de 6 dígitos para <strong>{flow_title}</strong> é:</p>
+              <div style="background: #f1f5f9; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+                <span style="font-size: 32px; font-weight: bold; letter-spacing: 6px; font-family: monospace; color: #0f172a;">{code}</span>
+              </div>
+              <p style="color: #64748b; font-size: 13px;">Este código é de uso único e expira em {self.OTP_TTL_SECONDS // 60} minutos.</p>
+            </div>
+            """,
+            subtype="html",
+        )
+
+        port = int(getattr(self._settings, "smtp_port", 587))
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=10) as server:
+                server.login(user, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=10) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                server.login(user, password)
+                server.send_message(msg)
+        return True
+
+    async def _dispatch_otp_email(self, email: str, code: str, flow: str) -> None:
+        """Envia o código OTP de 6 dígitos diretamente pela API via SMTP (ex.: Gmail do usuário)."""
+        import asyncio
+        import logging
+
+        logger = logging.getLogger(__name__)
+        try:
+            sent = await asyncio.to_thread(self._send_smtp_otp_sync, email, code, flow)
+            if sent:
+                logger.info("OTP email sent via SMTP to %s", email)
+        except Exception as exc:
+            logger.warning(
+                "Could not deliver SMTP OTP email to %s (%s); local dev OTP still active.",
+                email,
+                exc,
+            )
 
     async def signup(
         self, payload: dict[str, Any], ip_address: str | None = None
@@ -215,7 +295,8 @@ class AuthService:
             confirmed=False,
         )
 
-        self._generate_and_store_otp(data.email, flow="signup")
+        code = self._generate_and_store_otp(data.email, flow="signup")
+        await self._dispatch_otp_email(data.email, code, flow="signup")
         await self._repo.log_otp_audit(
             user_id=user_id,
             email_hash=_email_sha256(data.email, self._settings.api_key_pepper),
@@ -249,7 +330,8 @@ class AuthService:
         if not hmac.compare_digest(candidate_hash, challenge.code_hash):
             raise UnauthorizedError("Código OTP inválido.")
 
-        challenge.consumed = True
+        if flow != "signup":
+            challenge.consumed = True
 
     def _build_session_response(self, profile: UserProfile) -> dict[str, Any]:
         access_token = create_jwt_token(
@@ -290,6 +372,7 @@ class AuthService:
         if account is None:
             raise UnauthorizedError("Código OTP inválido ou expirado.")
 
+        account.confirmed = False
         try:
             self._verify_challenge(norm_email, token, flow="signup")
         except AppError:
@@ -301,8 +384,9 @@ class AuthService:
             )
             raise
 
-        account.confirmed = True
         profile = await self._repo.get_profile_by_id(account.user_id)
+        if profile is None:
+            profile = await self._repo.get_profile_by_email(account.email)
         if profile is None:
             profile = await self._repo.create_profile(
                 user_id=account.user_id,
@@ -312,6 +396,14 @@ class AuthService:
                 birth_date=account.birth_date,
                 email=account.email,
             )
+        account.user_id = profile.id
+        account.confirmed = True
+        if hasattr(self._repo, "save_password_hash"):
+            encoded = f"pbkdf2${account.password_salt.hex()}${account.password_hash.hex()}"
+            await self._repo.save_password_hash(account.email, encoded)
+        challenge = self._challenges.get((norm_email, "signup"))
+        if challenge is not None:
+            challenge.consumed = True
 
         await self._repo.log_otp_audit(
             user_id=profile.id,
@@ -321,6 +413,35 @@ class AuthService:
         )
         return self._build_session_response(profile)
 
+    async def _resolve_confirmed_account(self, norm_email: str) -> PendingAuthAccount | None:
+        account = self._accounts_by_email.get(norm_email)
+        if account is not None and account.confirmed:
+            return account
+        profile = await self._repo.get_profile_by_email(norm_email)
+        if profile is None:
+            return None
+        salt_b = b""
+        hash_b = b""
+        if hasattr(self._repo, "get_password_hash"):
+            encoded = await self._repo.get_password_hash(norm_email)
+            if encoded and encoded.startswith("pbkdf2$") and encoded.count("$") == 2:
+                _, s_hex, h_hex = encoded.split("$")
+                salt_b = bytes.fromhex(s_hex)
+                hash_b = bytes.fromhex(h_hex)
+        hydrated = PendingAuthAccount(
+            user_id=profile.id,
+            username=profile.username,
+            first_name=profile.first_name,
+            last_name=profile.last_name,
+            birth_date=profile.birth_date,
+            email=profile.email,
+            password_salt=salt_b,
+            password_hash=hash_b,
+            confirmed=True,
+        )
+        self._accounts_by_email[norm_email] = hydrated
+        return hydrated
+
     async def login_step1(
         self, email: str, password: str, ip_address: str | None = None
     ) -> dict[str, Any]:
@@ -329,17 +450,30 @@ class AuthService:
         Retorna mensagem genérica em falha para evitar enumeração de contas.
         """
         norm_email = str(email or "").strip().lower()
-        account = self._accounts_by_email.get(norm_email)
+        account = await self._resolve_confirmed_account(norm_email)
         if account is None or not account.confirmed:
             # Simula derivação para equalizar tempo de resposta
             _hash_password(password or "dummy")
             raise UnauthorizedError("Credenciais inválidas.")
 
-        _, candidate_hash = _hash_password(password or "", salt=account.password_salt)
-        if not hmac.compare_digest(candidate_hash, account.password_hash):
-            raise UnauthorizedError("Credenciais inválidas.")
+        if not account.password_salt and not account.password_hash:
+            # Conta legada em auth.users sem hash PBKDF2 salvo: grava o hash se a senha atender o mínimo
+            if len(password or "") < 8:
+                raise UnauthorizedError("Credenciais inválidas.")
+            s_new, h_new = _hash_password(password)
+            account.password_salt = s_new
+            account.password_hash = h_new
+            if hasattr(self._repo, "save_password_hash"):
+                await self._repo.save_password_hash(
+                    norm_email, f"pbkdf2${s_new.hex()}${h_new.hex()}"
+                )
+        else:
+            _, candidate_hash = _hash_password(password or "", salt=account.password_salt)
+            if not hmac.compare_digest(candidate_hash, account.password_hash):
+                raise UnauthorizedError("Credenciais inválidas.")
 
-        self._generate_and_store_otp(norm_email, flow="login")
+        code = self._generate_and_store_otp(norm_email, flow="login")
+        await self._dispatch_otp_email(norm_email, code, flow="login")
         await self._repo.log_otp_audit(
             user_id=account.user_id,
             email_hash=_email_sha256(norm_email, self._settings.api_key_pepper),
@@ -356,7 +490,7 @@ class AuthService:
     ) -> dict[str, Any]:
         """Etapa 2 do login: valida o OTP de 6 dígitos e devolve a sessão (`access_token`)."""
         norm_email = str(email or "").strip().lower()
-        account = self._accounts_by_email.get(norm_email)
+        account = await self._resolve_confirmed_account(norm_email)
         if account is None or not account.confirmed:
             raise UnauthorizedError("Código OTP inválido ou expirado.")
 
@@ -403,8 +537,11 @@ class AuthService:
                 )
 
         account = self._accounts_by_email.get(norm_email)
+        if account is None and flow in {"login", "reset"}:
+            account = await self._resolve_confirmed_account(norm_email)
         if account is not None:
-            self._generate_and_store_otp(norm_email, flow=flow)
+            code = self._generate_and_store_otp(norm_email, flow=flow)
+            await self._dispatch_otp_email(norm_email, code, flow=flow)
             event_map = {
                 "signup": "signup_sent",
                 "login": "login_sent",
@@ -426,9 +563,10 @@ class AuthService:
     ) -> dict[str, Any]:
         """Inicia fluxo de recuperação de senha enviando OTP (sem revelar se email existe)."""
         norm_email = str(email or "").strip().lower()
-        account = self._accounts_by_email.get(norm_email)
+        account = await self._resolve_confirmed_account(norm_email)
         if account is not None and account.confirmed:
-            self._generate_and_store_otp(norm_email, flow="reset")
+            code = self._generate_and_store_otp(norm_email, flow="reset")
+            await self._dispatch_otp_email(norm_email, code, flow="reset")
             await self._repo.log_otp_audit(
                 user_id=account.user_id,
                 email_hash=_email_sha256(norm_email, self._settings.api_key_pepper),
@@ -449,7 +587,7 @@ class AuthService:
                 "weak_password", "A nova senha deve conter no mínimo 12 caracteres.", 400
             )
         norm_email = str(email or "").strip().lower()
-        account = self._accounts_by_email.get(norm_email)
+        account = await self._resolve_confirmed_account(norm_email)
         if account is None or not account.confirmed:
             raise UnauthorizedError("Código OTP inválido ou expirado.")
 
@@ -457,6 +595,10 @@ class AuthService:
         salt, pwd_hash = _hash_password(new_password)
         account.password_salt = salt
         account.password_hash = pwd_hash
+        if hasattr(self._repo, "save_password_hash"):
+            await self._repo.save_password_hash(
+                norm_email, f"pbkdf2${salt.hex()}${pwd_hash.hex()}"
+            )
 
         await self._repo.log_otp_audit(
             user_id=account.user_id,

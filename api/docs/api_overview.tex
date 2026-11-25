@@ -1,0 +1,93 @@
+\documentclass[9pt,a4paper,twocolumn]{extarticle}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage[margin=1.4cm,top=1.5cm,bottom=1.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{cite}
+\usepackage{titlesec}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue
+}
+
+\titlespacing*{\section}{0pt}{1.2ex plus 0.3ex minus .2ex}{0.6ex plus .1ex}
+\titlespacing*{\subsection}{0pt}{0.9ex plus 0.2ex minus .1ex}{0.4ex plus .1ex}
+\setlength{\parskip}{1.5pt}
+\setlength{\columnsep}{0.55cm}
+
+\title{\vspace{-1.2cm}\textbf{\Large Arquitetura e Especificação da API de Detecção Multimodal de Domínios Maliciosos}\vspace{-0.4cm}}
+\author{\normalsize Documentação Técnica e Científica do Sistema (\texttt{Domain Detection API v0.1.0})}
+\date{\vspace{-0.6cm}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Este documento apresenta a arquitetura de software, as ferramentas computacionais, o pipeline de engenharia de atributos em tempo real e a especificação dos endpoints da \textit{Domain Detection API}. O sistema expõe um classificador ensemble multimodal em nível de produção, projetado para identificar nomes de domínios maliciosos a partir da fusão de representações tabulares, visuais e textuais, integrando mecanismos estritos de autenticação multifator, gestão criptográfica de chaves de acesso e persistência relacional assíncrona.
+\end{abstract}
+
+\section{Introdução e Ferramentas do Sistema}
+A detecção precoce de domínios maliciosos constitui um desafio crítico de segurança cibernética, exigindo a correlação simultânea de padrões lexicográficos, configurações de infraestrutura DNS e indicadores de reputação geográfica e de sistemas autônomos (ASN). Para atender a esse requisito com baixa latência e alta confiabilidade, a \textit{Domain Detection API} foi implementada em Python sobre o framework assíncrono FastAPI~\cite{tiangolo2018fastapi} e o servidor ASGI Uvicorn. Essa base tecnológica permite o processamento concorrente de entradas e saídas de rede (I/O não bloqueante) durante as consultas externas de resolução de nomes e registro de domínio.
+
+Complementando o núcleo web, a camada de coleta e validação emprega as bibliotecas \texttt{idna} e \texttt{tldextract} para canonização sintática e isolamento do domínio registrável (eTLD+1), enquanto \texttt{dnspython} e \texttt{python-whois} realizam a extração ativa de registros de infraestrutura. No âmbito da persistência e controle de estado, o sistema adota o padrão \textit{Repository} sobre o driver assíncrono \texttt{asyncpg}, conectando-se ao PostgreSQL/Supabase com suporte a políticas de segurança em nível de linha (\textit{Row Level Security} --- RLS) e mantendo um repositório homólogo em memória para execução determinística de testes automatizados via \texttt{pytest}.
+
+\section{Engenharia de Atributos e Inferência Multimodal}
+Ao receber uma requisição de inspeção, o serviço orquestra a extração de um vetor canônico composto por exatamente 42 atributos numéricos, divididos em três grupos semânticos complementares. O primeiro grupo compreende 13 atributos lexicais extraídos diretamente da cadeia de caracteres do domínio normalizado, incluindo comprimento total, contagem e razão de dígitos, proporção de vogais e consoantes, caracteres especiais, quantidade de hífens, sequências contíguas máximas e a entropia de Shannon de segunda ordem. Em seguida, o coletor DNS resolve de forma assíncrona os registros \texttt{A}, \texttt{AAAA}, \texttt{MX}, \texttt{NS}, \texttt{CNAME} e \texttt{SOA} (com caminhamento hierárquico em até três níveis para recuperação de parâmetros de autoridade), consolidando 23 indicadores de volume de endereçamento IP, diversidade de ASNs, flags de ausência e estatísticas de tempo de vida em cache (\textit{Time-to-Live} --- TTL).
+
+Concomitantemente, o módulo de enriquecimento WHOIS e de risco geográfico extrai os 6 atributos finais do vetor canônico: presença de registro WHOIS (\texttt{has\_whois}), tempo de existência (\texttt{lifetime}), tempo de atividade (\texttt{active\_time}), indicador de resolução geográfica (\texttt{has\_country}), risco empírico por país (\textit{Country Code Risk} --- $\text{CCR} \in [0,1]$) e risco empírico por sistema autônomo (\textit{Country/ASN Risk} --- $\text{CCA} \in [0,1]$). Os escores $\text{CCR}$ e $\text{CCA}$ são computados pela média aritmética das probabilidades condicionais pré-tabeladas no conjunto de treinamento (325.975 amostras oriundas da partição estratificada 70/15/15 com semente fixa), garantindo alinhamento exato em ponto flutuante de dupla precisão (\texttt{float64}) com as árvores de decisão e tensores de inferência.
+
+A partir desse vetor canônico de 42 dimensões, o pipeline sintetiza três representações distintas em memória RAM para alimentar o motor \texttt{Domain\_Ensemble}~\cite{wolpert1992stacked}. Na modalidade visual, o vetor escalonado no intervalo $[0,1]$ é projetado em coordenadas polares para construir uma matriz de diferenças trigonométricas via \textit{Gramian Angular Difference Field} (GADF)~\cite{wang2015imaging} de dimensão $42 \times 42$, convertida em tensor RGB de 3 canais através de mapeamento espectral \textit{viridis} e avaliada exclusivamente pela rede convolucional residual ResNet-18~\cite{he2016deep} (\texttt{ResNet18-SEQ-42-Domain-Custom\_20.pth}). Na modalidade textual, os atributos brutos são serializados em um prompt estruturado de sete seções (\texttt{[name]}, \texttt{[entropy]}, \texttt{[whois]}, \texttt{[risk]}, \texttt{[dns]}, \texttt{[ttl]} e \texttt{[soa]}), submetido ao modelo de linguagem \texttt{Llama-3.2-1B-Instruct}~\cite{dubey2024llama3} adaptado via \textit{Low-Rank Adaptation} (LoRA/PEFT)~\cite{hu2022lora}. Na modalidade tabular, o vetor canônico alimenta diretamente o classificador de \textit{Gradient Boosting} baseado em histogramas (\texttt{HistGradientBoostingClassifier}, \texttt{hist\_gradient\_boosting\_seed42.joblib})~\cite{ke2017lightgbm,pedregosa2011scikit}. Por fim, um meta-classificador de Regressão Logística combina as probabilidades posteriores $(p_{\text{vision}}, p_{\text{llm}}, p_{\text{tabular}})$ para emitir o escore consolidado e o veredito binário (\texttt{malicious} ou \texttt{benign}).
+
+\section{Segurança, Autenticação e Especificação dos Endpoints}
+A superfície de exposição da API implementa defesa em profundidade, exigindo que o cadastro de usuários valide a maioridade civil ($\ge 18$ anos) e que tanto o registro quanto o login operem sob autenticação em duas etapas com código de uso único (OTP de 6 dígitos) antes da emissão de tokens de sessão JSON Web Token (JWT HS256)~\cite{rfc7519}. Adicionalmente, o consumo programático do pipeline de inferência requer uma chave de API exclusiva (\texttt{dmd\_live\_...}), cujo segredo completo é retornado uma única vez no momento da geração e armazenado no banco de dados exclusivamente sob a forma de resumo criptográfico $\text{HMAC-SHA256}(\text{pepper}, k)$~\cite{rfc2104}, mitigando riscos de vazamento em repouso.
+
+O controle de tráfego e a observabilidade são assegurados por um limitador de taxa em janela deslizante (\textit{sliding window rate limiter}), que impõe cotas por minuto e diárias por chave e por endereço IP, bem como por um middleware de contexto que injeta identificadores únicos de rastreamento (\texttt{X-Request-Id}) e cabeçalhos padronizados de cota (\texttt{X-RateLimit-*}). A Tabela~\ref{tab:endpoints} sintetiza a totalidade dos endpoints REST disponibilizados pelo sistema sob o prefixo \texttt{/v1} e nas rotas operacionais de monitoramento.
+
+\begin{table*}[t]
+\centering
+\caption{Especificação resumida dos endpoints REST implementados na \textit{Domain Detection API}.}
+\label{tab:endpoints}
+\small
+\begin{tabularx}{\textwidth}{lllX}
+\toprule
+\textbf{Método} & \textbf{Rota / Endpoint} & \textbf{Autenticação} & \textbf{Funcionalidade Principal e Contrato de Operação} \\
+\midrule
+\texttt{GET} & \texttt{/healthz} & Pública & Sonda de vivacidade (\textit{liveness probe}) para orquestradores de contêineres. \\
+\texttt{GET} & \texttt{/readyz} & Pública & Sonda de prontidão (\textit{readiness probe}) reportando estado e versão do ensemble. \\
+\midrule
+\texttt{POST} & \texttt{/v1/auth/signup} & Pública & Valida dados cadastrais e maioridade ($\ge 18$ anos), enviando desafio OTP (\texttt{202}). \\
+\texttt{POST} & \texttt{/v1/auth/signup/verify} & Pública (OTP) & Confirma o OTP de cadastro, persiste o perfil em \texttt{profiles} e emite sessão JWT. \\
+\texttt{POST} & \texttt{/v1/auth/login} & Pública & Etapa 1 do login: valida credenciais sem emitir sessão e dispara código OTP. \\
+\texttt{POST} & \texttt{/v1/auth/login/verify} & Pública (OTP) & Etapa 2 do login: valida o OTP de 6 dígitos e retorna \texttt{access\_token} e \texttt{refresh\_token}. \\
+\texttt{POST} & \texttt{/v1/auth/otp/resend} & Pública & Reenvia o código OTP ativo respeitando o tempo de recarga (\textit{cooldown}) de 60 s. \\
+\texttt{POST} & \texttt{/v1/auth/logout} & Bearer JWT & Revoga imediatamente o token JWT ativo na lista de bloqueio de sessão. \\
+\texttt{POST} & \texttt{/v1/auth/password/reset} & Pública & Inicia o fluxo de recuperação de conta com disparo de OTP sem enumeração de e-mail. \\
+\texttt{POST} & \texttt{/v1/auth/password/reset/verify} & Pública (OTP) & Valida o OTP de recuperação e atualiza a credencial com derivação PBKDF2-HMAC. \\
+\midrule
+\texttt{GET} & \texttt{/v1/me} & Bearer JWT & Retorna os dados do perfil autenticado e o resumo da chave de API ativa. \\
+\texttt{POST} & \texttt{/v1/keys} & Bearer JWT & Emite chave de API (\texttt{dmd\_live\_...}) exibida uma única vez (\texttt{Cache-Control: no-store}). \\
+\texttt{GET} & \texttt{/v1/keys} & Bearer JWT & Lista os metadados seguros das chaves do usuário sem expor o resumo \texttt{key\_hash}. \\
+\texttt{POST} & \texttt{/v1/keys/\{key\_id\}/rotate} & Bearer JWT & Revoga atomicamente a chave anterior e provisiona um novo segredo ativo. \\
+\texttt{DELETE} & \texttt{/v1/keys/\{key\_id\}} & Bearer JWT & Revoga imediatamente uma chave de API específica pertencente ao usuário. \\
+\texttt{GET} & \texttt{/v1/usage} & Bearer JWT & Retorna o consumo das cotas diárias/por minuto e o histórico paginado de requisições. \\
+\midrule
+\texttt{POST} & \texttt{/v1/domains/analyze} & \texttt{X-API-Key} / JWT & Executa coleta DNS/WHOIS, extrai 42 atributos, gera GADF/prompt e infere veredito. \\
+\texttt{GET} & \texttt{/v1/domains/analyses/\{id\}} & \texttt{X-API-Key} / JWT & Recupera os artefatos, evidências e escores de uma análise prévia pelo seu UUID. \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+Por fim, o endpoint central \texttt{POST /v1/domains/analyze} incorpora uma camada de cache semântico com tempo de expiração configurável (12 horas por versão de modelo), evitando recomputações redundantes de rede e GPU para domínios recentemente inspecionados. Cada análise concluída retorna ao cliente um documento JSON autoexplicativo contendo o veredito final, as probabilidades individuais de cada especialista do ensemble, os pesos do meta-classificador, o dicionário estruturado dos 42 atributos, as evidências de infraestrutura coletadas, o prompt textual de sete seções e a imagem GADF codificada em Base64, garantindo auditabilidade e reprodutibilidade científica ponta a ponta.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

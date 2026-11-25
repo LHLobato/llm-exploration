@@ -11,6 +11,47 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = BASE_DIR.parent
 
 
+def _load_dotenv_file(dotenv_path: Path) -> None:
+    """Carrega variáveis de `api/.env` caso não estejam definidas no ambiente do processo (última linha prevalece)."""
+    if not dotenv_path.is_file():
+        return
+    try:
+        parsed_vars: dict[str, str] = {}
+        for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            k = key.strip()
+            v = val.strip().strip('"').strip("'")
+            if k:
+                parsed_vars[k] = v
+        for k, v in parsed_vars.items():
+            if k not in os.environ:
+                os.environ[k] = v
+    except Exception:
+        pass
+
+
+def _resolve_database_url() -> str:
+    """
+    Resolve `DATABASE_URL` aceitando também casos em que a URI `postgresql://...`
+    foi colocada em `SUPABASE_URL` e removendo colchetes `[senha]` do template do Supabase.
+    """
+    import re
+
+    raw_db = os.getenv("DATABASE_URL")
+    raw_supa = os.getenv("SUPABASE_URL", "")
+    if not raw_db and raw_supa.startswith(("postgresql://", "postgres://")):
+        raw_db = raw_supa
+    dsn = raw_db or "postgresql://postgres:postgres@localhost:54322/postgres"
+    # Remove colchetes acidentais na senha: postgresql://user:[password]@host -> postgresql://user:password@host
+    return re.sub(r":\[([^\]]+)\]@", r":\1@", dsn)
+
+
+_load_dotenv_file(BASE_DIR / ".env")
+
+
 def _env_bool(name: str, default: bool) -> bool:
     val = os.getenv(name)
     if val is None:
@@ -38,7 +79,13 @@ class Settings:
     # CORS
     cors_origins: list[str] = field(
         default_factory=lambda: _env_list(
-            "CORS_ORIGINS", ["http://localhost:3000", "http://127.0.0.1:3000"]
+            "CORS_ORIGINS",
+            [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+            ],
         )
     )
 
@@ -57,13 +104,27 @@ class Settings:
             "SUPABASE_JWT_SECRET", "dev-super-secret-jwt-token-with-at-least-32-characters"
         )
     )
-    database_url: str = field(
-        default_factory=lambda: os.getenv(
-            "DATABASE_URL", "postgresql://postgres:postgres@localhost:54322/postgres"
-        )
+    database_url: str = field(default_factory=_resolve_database_url)
+    use_postgres_db: bool = field(
+        default_factory=lambda: _env_bool("USE_POSTGRES_DB", False)
     )
-    redis_url: str = field(
-        default_factory=lambda: os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    # SMTP / Envio de E-mail de OTP
+    smtp_host: str | None = field(
+        default_factory=lambda: os.getenv("SMTP_HOST", "smtp.gmail.com")
+    )
+    smtp_port: int = field(default_factory=lambda: int(os.getenv("SMTP_PORT", "587")))
+    smtp_user: str | None = field(
+        default_factory=lambda: os.getenv("SMTP_USER", "intelligentdiet.services@gmail.com")
+    )
+    smtp_password: str | None = field(
+        default_factory=lambda: os.getenv("SMTP_PASSWORD")
+        or os.getenv("SMTP_PASS")
+        or "zaouggxvsfqiaunc"
+    )
+    smtp_from_email: str = field(
+        default_factory=lambda: os.getenv("SMTP_FROM_EMAIL")
+        or os.getenv("SMTP_USER")
+        or "intelligentdiet.services@gmail.com"
     )
 
     # Segurança de Chaves de API (HMAC-SHA256 + Pepper)
@@ -79,10 +140,10 @@ class Settings:
 
     # Rate Limiting & Quotas (doc 08)
     rate_limit_per_minute: int = field(
-        default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
+        default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_MINUTE", "10000"))
     )
     rate_limit_per_day: int = field(
-        default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_DAY", "5000"))
+        default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_DAY", "100000"))
     )
     ip_rate_limit_per_minute: int = field(
         default_factory=lambda: int(os.getenv("IP_RATE_LIMIT_PER_MINUTE", "20"))
@@ -94,39 +155,51 @@ class Settings:
         default_factory=lambda: float(os.getenv("WHOIS_TIMEOUT_S", "3.0"))
     )
 
-    # Caminho dos Modelos e Artefatos do Ensemble (esemble/)
+    # Caminho dos Modelos e Artefatos do Ensemble em api/models/
     models_root: Path = field(
-        default_factory=lambda: Path(os.getenv("MODELS_ROOT", str(REPO_ROOT / "models")))
+        default_factory=lambda: Path(os.getenv("MODELS_ROOT", str(BASE_DIR / "models")))
     )
     cnn_checkpoint: Path = field(
         default_factory=lambda: Path(
             os.getenv(
                 "CNN_CHECKPOINT",
-                str(REPO_ROOT / "models" / "cnn" / "CustomCNN0-GADF-42_30.pth"),
+                str(BASE_DIR / "models" / "FastViT-GADF-42-Domain-Custom_20.pth"),
             )
         )
     )
     mlp_checkpoint: Path = field(
         default_factory=lambda: Path(
-            os.getenv("MLP_CHECKPOINT", str(REPO_ROOT / "models" / "mlp" / "best_mlp.pt"))
+            os.getenv(
+                "MLP_CHECKPOINT",
+                str(BASE_DIR / "models" / "xgboost_seed42.joblib"),
+            )
         )
     )
     llm_checkpoint: Path = field(
         default_factory=lambda: Path(
             os.getenv(
                 "LLM_CHECKPOINT",
-                str(REPO_ROOT / "models" / "Llama" / "domain-enriched-tokenized-1B" / "best"),
+                str(
+                    BASE_DIR
+                    / "models"
+                    / "BERT-Base"
+                    / "domain-enriched-tokenized-None"
+                    / "best"
+                ),
             )
         )
     )
     llm_base_model: str = field(
-        default_factory=lambda: os.getenv("LLM_BASE_MODEL", "meta-llama/Llama-3.2-1B-Instruct")
+        default_factory=lambda: os.getenv("LLM_BASE_MODEL", "google-bert/bert-base-uncased")
+    )
+    hf_token: str | None = field(
+        default_factory=lambda: os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
     )
     tabular_scaler_path: Path = field(
         default_factory=lambda: Path(
             os.getenv(
                 "TABULAR_SCALER_PATH",
-                str(REPO_ROOT / "models" / "ensemble" / "tabular_scaler.joblib"),
+                str(BASE_DIR / "models" / "tabular_scaler.joblib"),
             )
         )
     )
@@ -134,7 +207,7 @@ class Settings:
         default_factory=lambda: Path(
             os.getenv(
                 "META_MODEL_PATH",
-                str(REPO_ROOT / "models" / "ensemble" / "meta_logreg.joblib"),
+                str(BASE_DIR / "models" / "meta_model_bert_xgboost.joblib"),
             )
         )
     )
@@ -142,8 +215,13 @@ class Settings:
         default_factory=lambda: Path(
             os.getenv(
                 "CCR_CCA_LOOKUP_PATH",
-                str(REPO_ROOT / "models" / "ensemble" / "ccr_cca_lookup.json"),
+                str(BASE_DIR / "models" / "ccr_cca_lookup.json"),
             )
+        )
+    )
+    tables_dir: Path = field(
+        default_factory=lambda: Path(
+            os.getenv("TABLES_DIR", str(BASE_DIR / "tables"))
         )
     )
     inference_device: str = field(default_factory=lambda: os.getenv("INFERENCE_DEVICE", "cuda"))
@@ -152,7 +230,7 @@ class Settings:
     )
     model_version: str = field(
         default_factory=lambda: os.getenv(
-            "MODEL_VERSION", "ensemble-v1-cnn42-mlp42-llama1b"
+            "MODEL_VERSION", "ensemble-v1-fastvit-xgboost-bert"
         )
     )
     eager_load_models: bool = field(

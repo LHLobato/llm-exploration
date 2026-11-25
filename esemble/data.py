@@ -18,7 +18,19 @@ def load_dataset_from_disk(image_path: str, domain_df: pd.DataFrame):
 
     files_df = pd.DataFrame(rows)
 
-    merged = files_df.merge(domain_df, on='name', how='inner').drop_duplicates()
+    if 'malicious' in domain_df.columns:
+        merged = files_df.merge(
+            domain_df.drop_duplicates(subset=['name', 'malicious']),
+            left_on=['name', 'label'],
+            right_on=['name', 'malicious'],
+            how='inner',
+        ).drop_duplicates(subset=['image_path'])
+    else:
+        merged = files_df.merge(
+            domain_df.drop_duplicates(subset=['name']),
+            on='name',
+            how='inner',
+        ).drop_duplicates(subset=['image_path'])
 
     print(f"[IMAGES]       {len(files_df)}")
     print(f"[DOMAINS]      {len(domain_df)}")

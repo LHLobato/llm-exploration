@@ -26,10 +26,13 @@ scikit-learn>=1.5.2
 pyts>=0.13.0
 Pillow>=10.4.0
 joblib>=1.4.2
+xgboost>=2.1.0
 
-# Deep Learning & LLM (esemble/: CNN.py, MLP.py, multimodal.py)
+# Deep Learning & LLM (FastViT, BERT-Base, PyTorch)
 # Note: torch & torchvision with CUDA 12.4 are pre-installed in the base Docker image
+timm>=1.0.9
 transformers>=4.45.0
+safetensors>=0.4.5
 peft>=0.13.0
 accelerate>=1.0.0
 bitsandbytes>=0.44.0

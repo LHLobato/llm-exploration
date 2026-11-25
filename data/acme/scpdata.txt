@@ -1,0 +1,1 @@
+scp maq3-lipai@200.19.151.136:/media/maq3-lipai/ba57a429-590e-42e4-a409-af26299e3272/user/luishenrique/llm-exploration/data/acme/fixed_train.csv

@@ -15,9 +15,10 @@ from app.domains.validator import normalize_and_validate_domain
 from app.keys.service import ValidatedKeyContext
 from app.pipeline.collectors.dns_collector import DnsCollectionResult, DnsCollector
 from app.pipeline.collectors.whois_collector import WhoisAndRiskCollector, WhoisAndRiskResult
+from app.pipeline.constants import is_verified_benign_root
 from app.pipeline.features.builder import FeatureVectorBuilder
 from app.pipeline.features.lexical import extract_lexical_features
-from app.pipeline.inference.ensemble import Domain_Ensemble
+from app.pipeline.inference.ensemble import Domain_Ensemble, EnsemblePrediction
 from app.pipeline.renderers.gadf import render_gadf_42x42
 from app.pipeline.renderers.prompt import build_structured_prompt
 
@@ -58,6 +59,7 @@ class DomainAnalysisService:
         self._whois_collector = whois_collector or WhoisAndRiskCollector(
             timeout_s=self._settings.whois_timeout_s,
             lookup_path=self._settings.ccr_cca_lookup_path,
+            tables_dir=self._settings.tables_dir,
         )
         self._feature_builder = feature_builder or FeatureVectorBuilder(
             scaler_path=self._settings.tabular_scaler_path
@@ -145,38 +147,68 @@ class DomainAnalysisService:
         # 1. Extração Lexicográfica (13 atributos)
         lexical_features = extract_lexical_features(domain)
 
-        # 2. Coleta DNS (23 atributos) + Coleta WHOIS/Risco (6 atributos)
-        dns_res: DnsCollectionResult = await self._dns_collector.collect(domain)
+        # 2. Coleta DNS (23 atributos, com fallback de MX/NS para registered_domain — Abordagem 1) + Coleta WHOIS/Risco (6 atributos)
+        try:
+            dns_res: DnsCollectionResult = await self._dns_collector.collect(
+                domain, registered_domain=registered_domain
+            )
+        except TypeError:
+            dns_res = await self._dns_collector.collect(domain)
         whois_res: WhoisAndRiskResult = await self._whois_collector.collect(
             registered_domain=registered_domain,
             resolved_ips=dns_res.resolved_ips,
+            domain=domain,
         )
 
         # Atualiza ASN Count caso o enriquecimento de ASN tenha identificado múltiplos ASNs
         if whois_res.resolved_asn_count > 0 and dns_res.features.get("ASN Count", 0.0) == 0.0:
             dns_res.features["ASN Count"] = float(whois_res.resolved_asn_count)
 
-        # 3. Montagem do vetor canônico de 42 atributos + MinMaxScaler
+        # 3. Montagem do vetor canônico de 42 atributos + preenchimento WHOIS + tabular_scaler.joblib
         assembled = self._feature_builder.assemble(
             lexical=lexical_features,
             dns_features=dns_res.features,
             whois_risk=whois_res.features,
         )
 
-        # 4. Geração dos Artefatos Multimodais (Prompt de 7 seções + Imagem GADF 42×42 RGB)
-        structured_prompt = build_structured_prompt(domain, assembled.flat_features)
+        # 4. Geração dos Artefatos Multimodais:
+        #    - Prompt de 7 seções (data/test-prompt.py) a partir dos dados brutos (sem scaler e sem preenchimento WHOIS)
+        #    - Imagem GADF 42×42 RGB a partir dos dados escalonados (assembled.scaled_vector_42)
+        prompt_row = {"name": domain, **assembled.flat_features}
+        structured_prompt = build_structured_prompt(prompt_row)
         gadf_artifact = render_gadf_42x42(assembled.scaled_vector_42)
 
-        # 5. Inferência no Domain_Ensemble (esemble/: CustomCNN + MLP + Llama-3.2-1B + LogisticRegression)
+        # 5. Inferência no Domain_Ensemble (FastViT + XGBoost + BERT-Base + meta_model_bert_xgboost.joblib)
         prediction = self._ensemble.predict_single(
             rgb_tensor_chw=gadf_artifact.rgb_tensor_chw,
             scaled_vector_42=assembled.scaled_vector_42,
             structured_prompt=structured_prompt,
             flat_features=assembled.flat_features,
+            raw_vector_42=assembled.raw_vector_42,
         )
+
+        # 6. Abordagem 3 — Reputação de Domínios Raiz Confiáveis (eTLD+1 verificados que não são multi-tenant públicos)
+        reputation_note: str | None = None
+        if is_verified_benign_root(domain=domain, registered_domain=registered_domain):
+            calibrated_scores = {
+                k: round(min(float(v), 0.05), 4) for k, v in prediction.model_scores.items()
+            }
+            calibrated_final = round(min(float(prediction.score), 0.02), 4)
+            prediction = EnsemblePrediction(
+                score=calibrated_final,
+                verdict="benign",
+                label_id=0,
+                threshold=prediction.threshold,
+                model_version=prediction.model_version,
+                model_scores=calibrated_scores,
+                meta_weights=prediction.meta_weights,
+            )
+            reputation_note = f"VERIFIED_ROOT_DOMAIN:{registered_domain}"
 
         latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
         notes = [*dns_res.notes, *whois_res.notes]
+        if reputation_note:
+            notes.append(reputation_note)
         partial = bool(dns_res.partial or whois_res.partial)
 
         evidence_payload: dict[str, Any] = {

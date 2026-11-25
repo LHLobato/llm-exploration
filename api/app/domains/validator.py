@@ -1,10 +1,11 @@
-"""Validação e normalização estrita de nomes de domínio (doc 05 e doc 06)."""
+"""Validação e normalização de nomes de domínio aplicando `clean_domain` (`dns-enrich.py`) e `remove_www_prefix` (`filterdata.py`)."""
 
 from __future__ import annotations
 
 import ipaddress
 import re
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from app.core.exceptions import InvalidDomainError
 
@@ -38,16 +39,39 @@ class NormalizedDomain:
     registered_domain: str
 
 
-def clean_domain(raw: str) -> str:
-    """Limpa espaços, converte para minúsculas e remove ponto final de FQDN."""
-    return (raw or "").strip().lower().rstrip(".")
+def clean_domain(url: str) -> str:
+    """
+    Extrai apenas o domínio puro de uma URL ou string de entrada (`data/less-is-more/dns-enrich.py`):
+    - Remove protocolos (`http://`, `https://`, `//`), caminhos, parâmetros, fragmentos e portas (`:8080`).
+    """
+    raw = str(url or "").strip().strip('"').strip("'")
+    if not raw:
+        return ""
+
+    # Se contiver espaço interno ou @ (credencial/email), rejeita antes de extrair
+    if any(ch in raw for ch in (" ", "\t", "\n", "@", "*")):
+        return ""
+
+    target = raw
+    if not target.startswith(("http://", "https://", "//")):
+        target = "//" + target
+
+    parsed = urlparse(target)
+    netloc = parsed.netloc or ""
+
+    # Trata IPv6 entre colchetes antes de remover porta
+    if netloc.startswith("[") and "]" in netloc:
+        host = netloc[1 : netloc.index("]")]
+    else:
+        host = netloc.split(":", 1)[0]
+
+    return host.strip().lower().rstrip(".")
 
 
 def remove_www_prefix(domain: str) -> str:
-    """Remove o prefixo `www.` mantendo paridade com `data/filterdata.py` e `data/enriching.py`."""
-    if domain.startswith("www."):
-        return domain[4:]
-    return domain
+    """Remove o prefixo `www.` mantendo paridade com `data/filterdata.py` (`re.sub(r'^www\\.', '', hostname)`)."""
+    d = str(domain or "").strip().lower()
+    return re.sub(r"^www\.", "", d)
 
 
 def extract_registered_domain(domain: str) -> str:
@@ -73,13 +97,11 @@ def extract_registered_domain(domain: str) -> str:
 
 def normalize_and_validate_domain(raw_input: str) -> NormalizedDomain:
     """
-    Valida que a string de entrada contém **apenas um nome de domínio válido** (doc 05):
-    1. Rejeita strings vazias, protocolos (`http://`, `https://`, `//`), caminhos (`/`),
-       query (`?`), fragmento (`#`), credenciais (`@`), portas (`:`), espaços, wildcards (`*`)
-       ou endereços IPv4/IPv6 literais.
-    2. Converte para minúsculas, remove ponto final e prefixo `www.`.
-    3. Converte IDN para ASCII/Punycode (`idna`).
-    4. Valida comprimento total (<= 253), labels RFC 1035 e bloqueia sufixos internos/reservados.
+    Extrai e normaliza o domínio de entrada aplicando `clean_domain` (`dns-enrich.py`)
+    e `remove_www_prefix` (`filterdata.py`):
+    1. Extrai o hostname puro removendo `http://`, `https://`, `www.`, caminhos, portas e parâmetros.
+    2. Rejeita strings vazias, endereços IPv4/IPv6 literais, wildcards ou sufixos reservados.
+    3. Converte IDN para ASCII/Punycode (`idna`) e extrai `registered_domain`.
     """
     if not isinstance(raw_input, str):
         raise InvalidDomainError()
@@ -88,16 +110,12 @@ def normalize_and_validate_domain(raw_input: str) -> NormalizedDomain:
     if not raw:
         raise InvalidDomainError("O nome do domínio não pode ser vazio.")
 
-    # Bloqueia URLs, caminhos, portas, credenciais, query strings, espaços ou wildcards
-    forbidden_substrings = ("://", "//", "/", "?", "#", "@", ":", " ", "\t", "\n", "*", ",")
-    if any(token in raw for token in forbidden_substrings):
-        raise InvalidDomainError(
-            "Informe apenas o nome do domínio (sem protocolo http/https, caminho, porta ou parâmetros)."
-        )
+    if any(token in raw for token in ("@", " ", "\t", "\n", "*", ",")):
+        raise InvalidDomainError("Formato de domínio inválido.")
 
     cleaned = remove_www_prefix(clean_domain(raw))
     if not cleaned:
-        raise InvalidDomainError()
+        raise InvalidDomainError("Não foi possível extrair um domínio válido da entrada.")
 
     # Rejeita literais IPv4 / IPv6
     try:

@@ -99,6 +99,12 @@ SOA_PARAMS_KEYS: tuple[str, ...] = (
     "SOA Serial Length",
 )
 
+# Médias exatas do conjunto de treino (extraídas de data/acme/fixed_train.csv)
+# Aplicadas nas features temporais (lifetime e active_time) quando WHOIS está ausente
+# para entrada no scaler / GADF / modelo tabular, sem alterar a composição dos prompts.
+TRAIN_MEAN_LIFETIME: float = 13.367311477661133
+TRAIN_MEAN_ACTIVE_TIME: float = 12.336384773254395
+
 # System Instruction exata de esemble/multimodal.py (linhas 36-39)
 SYSTEM_INSTRUCTION: str = (
     "You are a cybersecurity classifier. "
@@ -108,3 +114,219 @@ SYSTEM_INSTRUCTION: str = (
 LLM_MAX_LENGTH: int = 160
 GADF_IMAGE_SIZE: int = 42
 GADF_IN_CHANNELS: int = 3
+
+# Provedores públicos de DNS dinâmico (DDNS), túneis e hospedagem compartilhada gratuita
+# nos quais subdomínios pertencem a terceiros não verificados (não devem herdar reputação nem fallback de MX/NS).
+PUBLIC_MULTI_TENANT_ROOTS: frozenset[str] = frozenset(
+    {
+        "duckdns.org",
+        "ddns.net",
+        "no-ip.com",
+        "no-ip.org",
+        "no-ip.biz",
+        "noip.com",
+        "hopto.org",
+        "zapto.org",
+        "sytes.net",
+        "myftp.org",
+        "myftp.biz",
+        "servebeer.com",
+        "serveblog.net",
+        "serveminecraft.net",
+        "servehttp.com",
+        "servegame.com",
+        "redirectme.net",
+        "bounceme.net",
+        "dyndns.org",
+        "dyndns.info",
+        "dynu.net",
+        "dynu.com",
+        "freedns.afraid.org",
+        "mooo.com",
+        "chickenkiller.com",
+        "crabdance.com",
+        "ignorelist.com",
+        "strangled.net",
+        "twilightparadox.com",
+        "us.to",
+        "uk.to",
+        "fr.to",
+        "ngrok.io",
+        "ngrok-free.app",
+        "ngrok.app",
+        "trycloudflare.com",
+        "workers.dev",
+        "pages.dev",
+        "vercel.app",
+        "netlify.app",
+        "herokuapp.com",
+        "github.io",
+        "gitlab.io",
+        "bitbucket.io",
+        "web.app",
+        "firebaseapp.com",
+        "appspot.com",
+        "blogspot.com",
+        "wordpress.com",
+        "weebly.com",
+        "wixsite.com",
+        "000webhostapp.com",
+        "infinityfreeapp.com",
+        "rf.gd",
+        "epizy.com",
+        "ozeu.com",
+        "itch.io",
+        "glitch.me",
+        "replit.dev",
+        "repl.co",
+        "onrender.com",
+        "fly.dev",
+        "railway.app",
+        "supabase.co",
+    }
+)
+
+# Lista de Reputação de Domínios Raiz Confiáveis (Abordagem 3 — eTLD+1 verificados que não oferecem subdomínios abertos a terceiros)
+VERIFIED_BENIGN_ROOT_DOMAINS: frozenset[str] = frozenset(
+    {
+        "google.com",
+        "google.com.br",
+        "google.co.uk",
+        "youtube.com",
+        "youtu.be",
+        "gmail.com",
+        "gstatic.com",
+        "googleapis.com",
+        "googleusercontent.com",
+        "android.com",
+        "chromium.org",
+        "microsoft.com",
+        "office.com",
+        "live.com",
+        "outlook.com",
+        "bing.com",
+        "msn.com",
+        "windows.com",
+        "windowsupdate.com",
+        "xbox.com",
+        "linkedin.com",
+        "github.com",
+        "npmjs.com",
+        "apple.com",
+        "icloud.com",
+        "mzstatic.com",
+        "cdn-apple.com",
+        "amazon.com",
+        "amazon.com.br",
+        "amazon.co.uk",
+        "aws.amazon.com",
+        "primevideo.com",
+        "imdb.com",
+        "twitch.tv",
+        "cloudflare.com",
+        "OneDrive.com".lower(),
+        "facebook.com",
+        "instagram.com",
+        "whatsapp.com",
+        "messenger.com",
+        "meta.com",
+        "threads.net",
+        "netflix.com",
+        "spotify.com",
+        "openai.com",
+        "chatgpt.com",
+        "anthropic.com",
+        "claude.ai",
+        "huggingface.co",
+        "pytorch.org",
+        "tensorflow.org",
+        "python.org",
+        "pypi.org",
+        "debian.org",
+        "ubuntu.com",
+        "canonical.com",
+        "kernel.org",
+        "gnu.org",
+        "mozilla.org",
+        "firefox.com",
+        "wikipedia.org",
+        "wikimedia.org",
+        "wikidata.org",
+        "archive.org",
+        "stackoverflow.com",
+        "stackexchange.com",
+        "reddit.com",
+        "x.com",
+        "twitter.com",
+        "discord.com",
+        "slack.com",
+        "zoom.us",
+        "notion.so",
+        "figma.com",
+        "canva.com",
+        "adobe.com",
+        "stripe.com",
+        "paypal.com",
+        "mercadolivre.com.br",
+        "mercadopago.com.br",
+        "globo.com",
+        "uol.com.br",
+        "itau.com.br",
+        "bradesco.com.br",
+        "bb.com.br",
+        "caixa.gov.br",
+        "nubank.com.br",
+        "gov.br",
+        "jus.br",
+        "leg.br",
+        "mil.br",
+        "edu.br",
+        "usp.br",
+        "unicamp.br",
+        "ufmg.br",
+        "ufrj.br",
+        "ufpe.br",
+        "ufrgs.br",
+        "unesp.br",
+        "cnpq.br",
+        "capes.gov.br",
+        "rnp.br",
+        "nic.br",
+        "registro.br",
+    }
+)
+
+VERIFIED_BENIGN_SUFFIXES: tuple[str, ...] = (
+    ".gov.br",
+    ".jus.br",
+    ".leg.br",
+    ".mil.br",
+    ".edu.br",
+    ".gov",
+    ".mil",
+    ".edu",
+)
+
+
+def is_public_multi_tenant_domain(domain: str, registered_domain: str) -> bool:
+    """Retorna `True` se o domínio pertencer a um provedor de DDNS/free-hosting aberto a terceiros."""
+    reg = registered_domain.strip().lower()
+    dom = domain.strip().lower()
+    if reg in PUBLIC_MULTI_TENANT_ROOTS:
+        return True
+    return any(dom == root or dom.endswith(f".{root}") for root in PUBLIC_MULTI_TENANT_ROOTS)
+
+
+def is_verified_benign_root(domain: str, registered_domain: str) -> bool:
+    """
+    Abordagem 3: Verifica se o domínio ou seu `registered_domain` pertence à lista de
+    domínios raiz confiáveis verificados (ex.: `google.com`, `youtube.com`, `.gov.br`, `.edu.br`)
+    e não é um provedor multi-tenant público.
+    """
+    if is_public_multi_tenant_domain(domain, registered_domain):
+        return False
+    reg = registered_domain.strip().lower()
+    dom = domain.strip().lower()
+    if reg in VERIFIED_BENIGN_ROOT_DOMAINS or dom in VERIFIED_BENIGN_ROOT_DOMAINS:
+        return True
+    return any(reg.endswith(suffix) or dom.endswith(suffix) for suffix in VERIFIED_BENIGN_SUFFIXES)

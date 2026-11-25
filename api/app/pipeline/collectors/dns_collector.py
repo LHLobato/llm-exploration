@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.pipeline.constants import DNS_FEATURE_ORDER
+from app.pipeline.constants import DNS_FEATURE_ORDER, is_public_multi_tenant_domain
 
 
 @dataclass
@@ -39,7 +39,11 @@ class DnsCollector:
         self._timeout_s = timeout_s
         self._lifetime_s = lifetime_s
 
-    def _sync_collect(self, domain: str) -> DnsCollectionResult:
+    def _sync_collect(
+        self,
+        domain: str,
+        registered_domain: str | None = None,
+    ) -> DnsCollectionResult:
         features = default_empty_dns_features()
         evidence: dict[str, Any] = {
             "a_records": [],
@@ -52,6 +56,13 @@ class DnsCollector:
         resolved_ips: list[str] = []
         notes: list[str] = []
         partial = False
+
+        reg_domain = (registered_domain or "").strip().lower()
+        allow_parent_fallback = bool(
+            reg_domain
+            and reg_domain != domain.strip().lower()
+            and not is_public_multi_tenant_domain(domain, reg_domain)
+        )
 
         try:
             import dns.exception  # type: ignore
@@ -110,32 +121,46 @@ class DnsCollector:
         except Exception:
             pass
 
-        # 3. Registro MX
-        try:
-            mx_ans = resolver.resolve(domain, "MX")
-            mxs = [str(getattr(r, "exchange", r)).rstrip(".") for r in mx_ans]
-            evidence["mx_records"] = mxs
-            _, t_med, _ = _ttl_stats(mx_ans)
-            features["MX Count"] = float(len(mxs))
-            features["MX Missing"] = 0.0
-            features["MX Medium TTL"] = float(t_med)
-        except dns.exception.Timeout:
-            partial = True
-            notes.append("DNS_MX_TIMEOUT")
-        except Exception:
-            features["MX Missing"] = 1.0
+        # 3. Registro MX (com fallback para registered_domain em subdomínios corporativos — Abordagem 1)
+        mx_targets = [domain] + ([reg_domain] if allow_parent_fallback else [])
+        for idx, target in enumerate(mx_targets):
+            try:
+                mx_ans = resolver.resolve(target, "MX")
+                mxs = [str(getattr(r, "exchange", r)).rstrip(".") for r in mx_ans]
+                if mxs:
+                    evidence["mx_records"] = mxs
+                    _, t_med, _ = _ttl_stats(mx_ans)
+                    features["MX Count"] = float(len(mxs))
+                    features["MX Missing"] = 0.0
+                    features["MX Medium TTL"] = float(t_med)
+                    if idx > 0:
+                        notes.append("DNS_MX_INHERITED_FROM_REGISTERED_DOMAIN")
+                    break
+            except dns.exception.Timeout:
+                if idx == 0:
+                    partial = True
+                    notes.append("DNS_MX_TIMEOUT")
+            except Exception:
+                features["MX Missing"] = 1.0
 
-        # 4. Registro NS
-        try:
-            ns_ans = resolver.resolve(domain, "NS")
-            nss = [str(r).rstrip(".") for r in ns_ans]
-            evidence["ns_records"] = nss
-            features["NS Count"] = float(len(nss))
-        except dns.exception.Timeout:
-            partial = True
-            notes.append("DNS_NS_TIMEOUT")
-        except Exception:
-            pass
+        # 4. Registro NS (com fallback para registered_domain em subdomínios corporativos — Abordagem 1)
+        ns_targets = [domain] + ([reg_domain] if allow_parent_fallback else [])
+        for idx, target in enumerate(ns_targets):
+            try:
+                ns_ans = resolver.resolve(target, "NS")
+                nss = [str(r).rstrip(".") for r in ns_ans]
+                if nss:
+                    evidence["ns_records"] = nss
+                    features["NS Count"] = float(len(nss))
+                    if idx > 0:
+                        notes.append("DNS_NS_INHERITED_FROM_REGISTERED_DOMAIN")
+                    break
+            except dns.exception.Timeout:
+                if idx == 0:
+                    partial = True
+                    notes.append("DNS_NS_TIMEOUT")
+            except Exception:
+                pass
 
         # 5. Registro CNAME
         try:
@@ -202,6 +227,10 @@ class DnsCollector:
             notes=notes,
         )
 
-    async def collect(self, domain: str) -> DnsCollectionResult:
+    async def collect(
+        self,
+        domain: str,
+        registered_domain: str | None = None,
+    ) -> DnsCollectionResult:
         """Executa a coleta DNS em thread pool para não bloquear o event loop."""
-        return await asyncio.to_thread(self._sync_collect, domain)
+        return await asyncio.to_thread(self._sync_collect, domain, registered_domain)

@@ -1,13 +1,15 @@
-import argparse
 import os
-import urllib
+
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+import argparse
+import math
 
 import evaluate
 import numpy as np
 import pandas as pd
 import torch
 from datasets import Dataset, DatasetDict
-from dotenv import load_dotenv
 from huggingface_hub import login
 from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
 from scipy.special import softmax
@@ -23,9 +25,17 @@ from transformers import (
     TrainingArguments,
 )
 
-load_dotenv()
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-login(token=os.getenv("HF_TOKEN"))
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+# O token vem da variável de ambiente HF_TOKEN (ou de um arquivo .env), nunca do código.
+_hf_token = os.getenv("HF_TOKEN")
+if _hf_token:
+    login(token=_hf_token)
 
 
 def get_args():
@@ -41,19 +51,12 @@ def get_args():
             "Llama-3",
             "TinyLlama",
             "Qwen",
-            "Gemma",
+            "Gemma-2B",
             "ModernBERT",
-            "DeepSeek",
         ],
     )
     parser.add_argument(
         "--modelpath", type=str, help="Caminho para o modelo no HuggingFace ou local"
-    )
-    parser.add_argument(
-        "--num_shots",
-        type=int,
-        default=2,
-        help="Número de exemplos por classe no few-shot (total = 2*num_shots)",
     )
     parser.add_argument(
         "--dataset",
@@ -67,8 +70,8 @@ def get_args():
             "httpparams",
             "lim",
             "phiusiil",
-            "15kphiusiil_subset",
-            "30kcustom_subset",
+            "10ksubset-phiusiil",
+            "10ksubset-custom",
         ],
     )
     parser.add_argument(
@@ -82,159 +85,28 @@ def get_args():
     parser.add_argument("--strategy", type=str, help="Strategy adopted")
     parser.add_argument("--num_epochs", type=int, help="Número de épocas")
     parser.add_argument("--check", action="store_true", help="Resume from checkpoint")
-    parser.add_argument("--batch", type=int, default=32, help="Batch")
     parser.add_argument("--optuna", action="store_true")
     parser.add_argument("--sample", action="store_true")
     return parser.parse_args()
 
 
-CHAT_TEMPLATE_MODELS = ["Llama-3", "Qwen", "Gemma", "TinyLlama", "DeepSeek"]
+CHAT_TEMPLATE_MODELS = ["Llama-3", "Qwen", "Gemma-2B", "TinyLlama"]
 
 
-LLM_MODELS = ["Llama-3", "TinyLlama", "Qwen", "Gemma", "DeepSeek"]
+LLM_MODELS = ["Llama-3", "TinyLlama", "Qwen", "Gemma-2B"]
 SYSTEM_INSTRUCTION = (
     "You are a cybersecurity classifier. "
     "Analyze the domain record below and classify it as benign or malicious. Use 0 for benign and 1 for malicious"
 )
 
-# Prefill inserido no início do turno do assistant em zero/few-shot: força o
-# próximo token gerado a ser o rótulo em si, em vez de deixar o modelo abrir
-# a resposta livremente (ex.: "I think...", "Based on...", que é o que ele
-# faz por padrão -- confirmado via diagnóstico nos 3 LLMs).
-LABEL_PREFILL = "Answer: "
+WARMUP_FRACTION = 0.05  # 5% dos passos totais de treino
 
+# ---------------------------------------------------------------------------
+# Métricas
+# ---------------------------------------------------------------------------
 accuracy = evaluate.load("accuracy")
 auc_score = evaluate.load("roc_auc")
 f1 = evaluate.load("f1")
-
-
-def split_70_15_15(
-    X: np.ndarray,
-    y: np.ndarray,
-    random_state: int = 0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Retorna X_train, X_val, X_test, y_train, y_val, y_test (70/15/15 estratificado)."""
-    X_train, X_temp, y_train, y_temp = train_test_split(
-        X, y, test_size=0.30, random_state=random_state, stratify=y
-    )
-    X_val, X_test, y_val, y_test = train_test_split(
-        X_temp, y_temp, test_size=0.50, random_state=random_state, stratify=y_temp
-    )
-    return X_train, X_val, X_test, y_train, y_val, y_test
-
-
-def dedupe_arrays(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Remove domínios duplicados (ex.: 'https://x.com' e 'www.x.com' que
-    colapsam pra mesma string após remove_www_prefix). Necessário antes de
-    formar os pools de zero/few-shot para não deixar o mesmo domínio cair
-    em exemplo de demonstração E em avaliação ao mesmo tempo."""
-    _, idx = np.unique(X, return_index=True)
-    idx = np.sort(idx)
-    return X[idx], y[idx]
-
-
-def split_example_eval(
-    X: np.ndarray, y: np.ndarray, example_frac: float = 0.10, random_state: int = 0
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Reserva example_frac (estratificado) como pool de exemplos para
-    few-shot; o restante (X_eval) é usado tanto no zero-shot quanto em
-    qualquer num_shots -- garante que o conjunto avaliado é sempre o mesmo,
-    independente da config de shots, e que nenhum exemplo de demo pode
-    aparecer como pergunta de teste (pools nascem disjuntos)."""
-    X_example, X_eval, y_example, y_eval = train_test_split(
-        X, y, test_size=1 - example_frac, random_state=random_state, stratify=y
-    )
-    return X_example, y_example, X_eval, y_eval
-
-
-def build_few_shot_pool(X_pool, y_pool, k, seed=0):
-    """Amostra k exemplos por classe do pool de exemplos (nunca do X_eval)
-    para servir de demonstração -- balanceado pra não enviesar o modelo
-    pra uma classe."""
-    rng = np.random.RandomState(seed)
-    pos_idx = np.where(y_pool == 1)[0]
-    neg_idx = np.where(y_pool == 0)[0]
-    chosen = np.concatenate(
-        [
-            rng.choice(pos_idx, size=k, replace=False),
-            rng.choice(neg_idx, size=k, replace=False),
-        ]
-    )
-    rng.shuffle(chosen)
-    return [(X_pool[i], int(y_pool[i])) for i in chosen]
-
-
-def load_csic() -> tuple[list, list]:
-    def loadData(file):
-        with open(file, "r", encoding="utf8") as f:
-            data = f.readlines()
-        result = []
-        for d in data:
-            d = d.strip()
-            if len(d) > 0:
-                result.append(d)
-        return result
-
-    bad_requests = loadData("../data/http/PreProcessedAnomalous.txt")
-    good_requests = loadData("../data/http/PreprocessedNormalTraining.txt")
-    all_requests = bad_requests + good_requests
-
-    labels_Bad = [1] * len(bad_requests)
-    labels_Good = [0] * len(good_requests)
-    labels = labels_Bad + labels_Good
-
-    return all_requests, labels
-
-
-def load_fwaf() -> tuple[list, list]:
-    def loadFile(name):
-        num_samples = 0
-        directory = str(os.getcwd())
-        filepath = os.path.join(directory, name)
-        with open(filepath, "r") as f:
-            data = f.readlines()
-        data = list(set(data))
-        result = []
-        for d in data:
-            d = str(
-                urllib.parse.unquote(d)
-            )  # converting url encoded data to simple string
-            result.append(d)
-            num_samples += 1
-            if num_samples >= 120000:
-                return result
-        return result
-
-    badQueries = loadFile("../data/http/badqueries.txt")
-    validQueries = loadFile("../data/http/goodqueries.txt")
-
-    badQueries = list(set(badQueries))
-    validQueries = list(set(validQueries))
-    allQueries = badQueries + validQueries
-    yBad = [
-        1 for i in range(0, len(badQueries))
-    ]  # labels, 1 for malicious and 0 for clean
-    yGood = [0 for i in range(0, len(validQueries))]
-    y = yBad + yGood
-    queries = allQueries
-
-    return queries, y
-
-
-def load_httpparams() -> tuple[list, list]:
-    df = pd.read_csv("../data/http/payload_full.csv")
-    print(df.head())
-    df.dropna(inplace=True)
-    df.loc[df["label"] == "norm", "label"] = 0
-    df.loc[df["label"] == "anom", "label"] = 1
-    df["label"] = df["label"].astype(int)
-    print(str(len(df)) + " Amostras")
-    print(df.columns)
-    print(df["attack_type"].unique())
-    payload = df["payload"].values
-    labels = df["label"].values
-
-    return payload, labels
 
 
 def remove_www_prefix(domains):
@@ -249,34 +121,13 @@ def remove_www_prefix(domains):
     return np.array(processed_domains)
 
 
-def get_label_token_ids(tokenizer, prefix_text: str) -> tuple[int, int]:
-    """
-    Deriva os IDs de token para '0' e '1' *no mesmo contexto textual* em que
-    serão de fato gerados (após o prefill), em vez de tokenizar '0'/'1'
-    isolados. BPE pode tokenizar um dígito de forma diferente dependendo do
-    texto imediatamente anterior -- tokenizar isolado dá o ID errado.
-    """
-    base_len = len(tokenizer(prefix_text, add_special_tokens=False).input_ids)
-    id0 = tokenizer(prefix_text + "0", add_special_tokens=False).input_ids[base_len]
-    id1 = tokenizer(prefix_text + "1", add_special_tokens=False).input_ids[base_len]
-    return id0, id1
+def predict_zero_few_shot(model, tokenizer, texts, batch_size=32):
 
-
-def predict_zero_few_shot(model, tokenizer, texts, batch_size=32, max_length=200):
-    # Deriva os IDs de '0'/'1' no mesmo contexto em que serão gerados
-    # (todos os prompts compartilham o mesmo sufixo LABEL_PREFILL, então
-    # basta derivar uma vez a partir do primeiro exemplo).
-    token_0, token_1 = get_label_token_ids(tokenizer, texts[0])
+    token_0 = tokenizer("0", add_special_tokens=False).input_ids[-1]
+    token_1 = tokenizer("1", add_special_tokens=False).input_ids[-1]
 
     all_logits = []
-    print("truncation_side:", tokenizer.truncation_side)
-    print("token_0 id:", token_0, "->", tokenizer.convert_ids_to_tokens([token_0]))
-    print("token_1 id:", token_1, "->", tokenizer.convert_ids_to_tokens([token_1]))
-    sample_ids = tokenizer(texts[0], add_special_tokens=False).input_ids
-    print(f"tamanho do 1º prompt tokenizado: {len(sample_ids)} (max_length={max_length})")
-    print("últimos 10 tokens do prompt:", tokenizer.convert_ids_to_tokens(sample_ids[-10:]))
 
-    # e, pra 5 amostras reais, compara logit restrito vs rótulo verdadeiro:
     for i in range(0, len(texts), batch_size):
         batch = texts[i : i + batch_size]
 
@@ -285,24 +136,13 @@ def predict_zero_few_shot(model, tokenizer, texts, batch_size=32, max_length=200
             return_tensors="pt",
             truncation=True,
             padding=True,
-            max_length=max_length,
+            max_length=200,
         ).to(model.device)
 
         with torch.no_grad():
             outputs = model(**inputs)
 
-        # Índice do último token real de cada sequência do batch.
-        # Funciona tanto com left padding (Llama/Qwen/TinyLlama) quanto
-        # right padding (Gemma): outputs.logits[:, -1, :] só é correto
-        # com left padding -- com right padding pega o logit de um token
-        # de padding para qualquer sequência mais curta que a maior do batch.
-        attn = inputs["attention_mask"]
-        seq_len = attn.size(1)
-        last_real_idx = seq_len - 1 - attn.flip(dims=[1]).argmax(dim=1)
-
-        last_token_logits = outputs.logits[
-            torch.arange(outputs.logits.size(0)), last_real_idx, :
-        ]
+        last_token_logits = outputs.logits[:, -1, :]
 
         restricted = last_token_logits[:, [token_0, token_1]]
 
@@ -338,12 +178,58 @@ def compute_metrics(eval_pred):
 
 
 def main(args):
-    if args.dataset == "domain-enriched":
+    if args.dataset == "lim":
+        col_to_get = "prompt" if args.strategy == "tokenized-prompt" else "0"
+        df = pd.read_csv("../data/less-is-more/BTCP.csv", index_col=False)
+        prompts = df[col_to_get].values
+        labels = df["label"].values
+
+        X_train, X_temp, y_train, y_temp = train_test_split(
+            prompts, labels, test_size=0.25, random_state=0, stratify=labels
+        )
+        X_val, X_test, y_val, y_test = train_test_split(
+            X_temp, y_temp, test_size=0.50, random_state=0, stratify=y_temp
+        )
+
+    elif args.dataset == "phiusiil":
+        if args.strategy == "tokenized-prompt":
+            df = pd.read_csv("../data/PhiUSIIL/phiusiil-filtered.csv", index_col=False)
+            names = df["prompt"].values
+
+        else:
+            df = pd.read_csv("../data/PhiUSIIL/phiusiil-filtered.csv", index_col=False)
+            names = df["Domain"].values
+        labels = df["label"].values
+
+        names = remove_www_prefix(names)
+
+        X_train, X_temp, y_train, y_temp = train_test_split(
+            names, labels, test_size=0.30, random_state=0, stratify=labels
+        )
+
+        X_val, X_test, y_val, y_test = train_test_split(
+            X_temp, y_temp, test_size=0.50, random_state=0, stratify=y_temp
+        )
+
+    elif args.dataset == "domain":
+        df = pd.read_csv("../dns-feature-enrichment/csvs/dataset.csv")
+        labels = df["malicious"].values
+        prompts = df["name"].values
+        df = None
+
+        X_train, X_temp, y_train, y_temp = train_test_split(
+            prompts, labels, test_size=0.30, random_state=0, stratify=labels
+        )
+        X_val, X_test, y_val, y_test = train_test_split(
+            X_temp, y_temp, test_size=0.50, random_state=0, stratify=y_temp
+        )
+
+    elif args.dataset == "domain-enriched":
         strategy = "prompt" if args.strategy == "tokenized" else "name"
 
-        df_train = pd.read_csv(f"../data/acme/fixed_train.csv", index_col=False)
-        df_val = pd.read_csv(f"../data/acme/fixed_val.csv", index_col=False)
-        df_test = pd.read_csv(f"../data/acme/fixed_test.csv", index_col=False)
+        df_train = pd.read_csv(f"data/acme/fixed_train.csv", index_col=False)
+        df_val = pd.read_csv(f"data/acme/fixed_val.csv", index_col=False)
+        df_test = pd.read_csv(f"data/acme/fixed_test.csv", index_col=False)
         X_train = df_train[strategy].values
         X_val = df_val[strategy].values
         X_test = df_test[strategy].values
@@ -355,33 +241,20 @@ def main(args):
             X_train, _, y_train, _ = train_test_split(
                 X_train, y_train, train_size=150000, random_state=0, stratify=y_train
             )
+
             X_val, _, y_val, _ = train_test_split(
                 X_val, y_val, train_size=35000, random_state=0, stratify=y_val
             )
+
             X_test, _, y_test, _ = train_test_split(
                 X_test, y_test, train_size=35000, random_state=0, stratify=y_test
             )
 
-    elif args.dataset == "phiusiil":
-        df = pd.read_csv("../data/PhiUSIIL/phiusiil-filtered.csv", index_col=False)
-        prompts = (
-            df["prompt"].values
-            if args.strategy == "tokenized-prompt"
-            else remove_www_prefix(df["Domain"].values)
-        )
-        labels = df["label"].values
-
-        if args.sample:
-            N_SAMPLES = min(36000, len(prompts))
-            _, prompts, _, labels = train_test_split(
-                prompts, labels, test_size=N_SAMPLES, random_state=0, stratify=labels
-            )
-
-        X_train, X_val, X_test, y_train, y_val, y_test = split_70_15_15(prompts, labels)
-
-    elif "subset" in args.dataset:
+    elif "10ksubset" in args.dataset:
         df = pd.read_csv(f"../data/{args.dataset}.csv", index_col=False)
 
+        # Os rótulos precisam ser lidos em qualquer estratégia (antes, só eram
+        # definidos no ramo "else" e davam NameError com tokenized-prompt).
         if "phiusiil" in args.dataset:
             labels = df["label"].values
         else:
@@ -396,53 +269,20 @@ def main(args):
                 names = df["name"].values
 
         names = remove_www_prefix(names)
-        X_train, X_val, X_test, y_train, y_val, y_test = split_70_15_15(names, labels)
 
-    elif args.dataset == "lim":
-        col_to_get = "prompt" if args.strategy == "tokenized-prompt" else "0"
-        df = pd.read_csv("../data/less-is-more/BTCP.csv", index_col=False)
-        prompts = df[col_to_get].values
-        labels = df["label"].values
-        X_train, X_val, X_test, y_train, y_val, y_test = split_70_15_15(prompts, labels)
+        X_train, X_temp, y_train, y_temp = train_test_split(
+            names, labels, test_size=0.30, random_state=0, stratify=labels
+        )
 
-    elif args.dataset == "domain":
-        df = pd.read_csv("../dns-feature-enrichment/csvs/dataset.csv")
-        labels = df["malicious"].values
-        prompts = df["name"].values
-        df = None
-        X_train, X_val, X_test, y_train, y_val, y_test = split_70_15_15(prompts, labels)
-
-    elif args.dataset in ("csic", "fwaf", "httpparams"):
-        loaders = {"csic": load_csic, "fwaf": load_fwaf, "httpparams": load_httpparams}
-        prompts, labels = loaders[args.dataset]()
-        X_train, X_val, X_test, y_train, y_val, y_test = split_70_15_15(prompts, labels)
+        X_val, X_test, y_val, y_test = train_test_split(
+            X_temp, y_temp, test_size=0.50, random_state=0, stratify=y_temp
+        )
 
     print("\n--- Tamanho dos Conjuntos ---")
     print(f"Treino:    {len(X_train)} amostras")
     print(f"Validação: {len(X_val)} amostras")
     print(f"Teste:     {len(X_test)} amostras")
     print("---------------------------\n")
-
-    if args.train_mode in ("zero", "few"):
-        # Não há treino de fato em zero/few-shot (sem gradiente), então
-        # reaproveita train+val+test inteiros como massa de avaliação em vez
-        # de restringir a X_test. Reserva 10% (estratificado) como pool de
-        # exemplos para few-shot -- X_eval (90%) é o MESMO conjunto usado no
-        # zero-shot e em qualquer num_shots, garantindo comparação justa
-        # entre configs. Os pools nascem disjuntos, então nenhum exemplo de
-        # demonstração pode vazar pro conjunto avaliado.
-        X_all = np.concatenate([X_train, X_val, X_test])
-        y_all = np.concatenate([y_train, y_val, y_test])
-        X_all, y_all = dedupe_arrays(X_all, y_all)
-
-        X_example_pool, y_example_pool, X_eval, y_eval = split_example_eval(
-            X_all, y_all, example_frac=0.10, random_state=0
-        )
-
-        print("\n--- Pools Zero/Few-Shot (após dedupe) ---")
-        print(f"Pool de exemplos (10%): {len(X_example_pool)} amostras")
-        print(f"Conjunto de avaliação (90%): {len(X_eval)} amostras")
-        print("------------------------------------------\n")
 
     train_dataset = Dataset.from_dict({"prompt": X_train, "label": y_train})
     val_dataset = Dataset.from_dict({"prompt": X_val, "label": y_val})
@@ -460,10 +300,8 @@ def main(args):
 
     def format_chat_prompt(prompt_text: str) -> str:
         """
-        Usado no fine-tuning (train_mode == 'tuning'): monta o prompt no chat
-        template nativo do modelo (Gemma, Llama, Qwen...), sem prefill de
-        resposta -- quem prevê o rótulo é o classifier head (SEQ_CLS), não a
-        geração de texto, então não faz sentido forçar continuação aqui.
+        Envolve o prompt enriquecido na estrutura role/content do chat template
+        nativo do modelo (ex: Gemma, Llama, Qwen).
 
         Resultado para o Gemma 2B Instruct:
             <start_of_turn>user
@@ -484,41 +322,6 @@ def main(args):
             messages, tokenize=False, add_generation_prompt=True
         )
 
-    def format_zero_shot(prompt_text: str) -> str:
-        """
-        Zero-shot: chat template padrão + LABEL_PREFILL anexado ao final.
-        Isso restringe o próximo token gerado a ser o rótulo em si -- sem o
-        prefill, o modelo abre a resposta livremente (ex.: "I think...",
-        "Based on...", "After..."), o que faz predict_zero_few_shot ler
-        logits de tokens de abertura de frase em vez de logits de
-        classificação (confirmado via diagnóstico).
-        """
-        formatted = format_chat_prompt(prompt_text)
-        return formatted + LABEL_PREFILL
-
-    def format_few_shot(prompt_text: str, examples: list[tuple[str, int]]) -> str:
-        """
-        Few-shot: injeta os exemplos de demonstração como turnos
-        user/assistant reais (não dentro do system_instruction) -- cada
-        modelo formata isso no chat template nativo dele, e o modelo vê o
-        padrão LABEL_PREFILL+rótulo em cada turno, igual ao que vai ter que
-        gerar no turno real. examples vem sempre do pool de exemplos
-        (nunca do X_eval).
-        """
-        messages = []
-        for i, (ex_text, ex_label) in enumerate(examples):
-            content = f"{SYSTEM_INSTRUCTION}\n\n{ex_text}" if i == 0 else ex_text
-            messages.append({"role": "user", "content": content})
-            messages.append(
-                {"role": "assistant", "content": f"{LABEL_PREFILL}{ex_label}"}
-            )
-
-        messages.append({"role": "user", "content": prompt_text})
-        formatted = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-        return formatted + LABEL_PREFILL
-
     def preprocess_function(examples):
         if args.model in CHAT_TEMPLATE_MODELS:
             formatted = [format_chat_prompt(p) for p in examples["prompt"]]
@@ -537,7 +340,7 @@ def main(args):
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
             tokenizer.pad_token_id = tokenizer.eos_token_id
-        tokenizer.padding_side = "right" if args.model == "Gemma" else "left"
+        tokenizer.padding_side = "right" if args.model == "Gemma-2B" else "left"
     elif args.model in ["DEBERTa", "ModernBERT"]:
         print("debertaa")
         optim = "adamw_8bit"
@@ -548,7 +351,7 @@ def main(args):
     label2id = {"Benign": 0, "Malicious": 1}
 
     bnb_config = None
-    if args.model in ["Qwen", "Gemma", "Llama-3", "TinyLlama", "DeepSeek"]:
+    if args.model in ["Qwen", "Gemma-2B", "Llama-3", "TinyLlama"]:
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
@@ -573,7 +376,9 @@ def main(args):
         )
         model.eval()
 
-    if args.model in LLM_MODELS:  # era só Gemma-2B
+    # O pad_token_id precisa estar no modelo para TODOS os LLMs (não só o Gemma),
+    # senão a classificação de sequência falha com batch > 1.
+    if args.model in LLM_MODELS:
         model.config.pad_token_id = tokenizer.pad_token_id
 
     if args.model == "DEBERTa":
@@ -581,6 +386,7 @@ def main(args):
         model.config.bos_token_id = tokenizer.bos_token_id
         model.config.eos_token_id = tokenizer.eos_token_id
 
+    target_modules = None
     if args.dora:
         if bnb_config:
             model = prepare_model_for_kbit_training(model)
@@ -616,7 +422,7 @@ def main(args):
                 "up_proj",
                 "down_proj",
             ],
-            "Gemma": [
+            "Gemma-2B": [
                 "q_proj",
                 "v_proj",
                 "k_proj",
@@ -638,50 +444,36 @@ def main(args):
         )
         model = get_peft_model(model, lora_config)
 
+    batch_size_map = {
+        "distilBERT": 8,
+        "ModernBERT": 8,
+        "BERT-Base": 8,
+        "DEBERTa": 8,
+        "Llama-3": 48,
+        "Qwen": 48,
+        "TinyLlama": 16,
+        "Gemma-2B": 48,
+    }
+    batch_size = batch_size_map.get(args.model, 8)
+
     lr = 2e-05
-    batch_size = args.batch
+
     outputdir = (
         f"../models/{args.model}/{args.dataset}-{args.strategy}-{args.parameters}/"
     )
     best = outputdir + "best/"
 
     if args.train_mode in ("zero", "few"):
-
-        few_shot_examples = None
-        if args.train_mode == "few":
-            few_shot_examples = build_few_shot_pool(
-                X_example_pool, y_example_pool, k=args.num_shots
-            )
-
+        # Formata os prompts (já usa seu format_chat_prompt existente)
         if args.model in CHAT_TEMPLATE_MODELS:
-            if args.train_mode == "zero":
-                test_texts = [format_zero_shot(p) for p in X_eval]
-            else:
-                test_texts = [format_few_shot(p, few_shot_examples) for p in X_eval]
+            test_texts = [format_chat_prompt(p) for p in X_test]
         else:
-            test_texts = [f"{SYSTEM_INSTRUCTION}\n\n{p}{LABEL_PREFILL}" for p in X_eval]
-
-        # max_length calculado dinamicamente com base no maior prompt real
-        # (few-shot com vários exemplos de demonstração pode passar longe
-        # dos 200 tokens fixos usados antes -- truncar cortava justamente o
-        # domínio real + o LABEL_PREFILL no final do prompt).
-        max_len_needed = (
-            max(
-                len(tokenizer(t, add_special_tokens=False).input_ids)
-                for t in test_texts
-            )
-            + 10
-        )
-        print(f"Max_len needed: {max_len_needed}")
+            test_texts = [f"{SYSTEM_INSTRUCTION}\n\n{p}" for p in X_test]
 
         logits = predict_zero_few_shot(
-            model,
-            tokenizer,
-            test_texts,
-            batch_size=batch_size,
-            max_length=max_len_needed,
+            model, tokenizer, test_texts, batch_size=batch_size
         )
-        labels = y_eval
+        labels = y_test
 
         metrics = compute_metrics((logits, labels))
 
@@ -689,13 +481,21 @@ def main(args):
         tokenized_datasets = raw_datasets.map(preprocess_function, batched=True)
         data_collator = DataCollatorWithPadding(tokenizer=tokenizer)
 
+        # warmup_ratio foi removido do TrainingArguments nas versões recentes do
+        # transformers; o equivalente é warmup_steps (inteiro), calculado aqui.
+        grad_accum = 8
+        epochs = args.num_epochs or 3
+        steps_per_epoch = math.ceil(len(tokenized_datasets["train"]) / (batch_size * grad_accum))
+        total_steps = steps_per_epoch * epochs
+        warmup_steps = max(1, int(WARMUP_FRACTION * total_steps))
+
         training_args = TrainingArguments(
             output_dir=outputdir,
             learning_rate=lr,
             per_device_train_batch_size=batch_size,
             per_device_eval_batch_size=batch_size,
-            gradient_accumulation_steps=8,
-            num_train_epochs=args.num_epochs,
+            gradient_accumulation_steps=grad_accum,
+            num_train_epochs=epochs,
             logging_strategy="epoch",
             eval_strategy="epoch",
             save_strategy="epoch",
@@ -704,7 +504,7 @@ def main(args):
             metric_for_best_model="AUC",
             bf16=True,
             greater_is_better=True,
-            warmup_ratio=0.05,
+            warmup_steps=warmup_steps,
             weight_decay=0.05,
             optim=optim,
         )
@@ -731,7 +531,7 @@ def main(args):
                     device_map="auto" if bnb_config else None,
                 )
 
-                if args.model == "Gemma":
+                if args.model in LLM_MODELS:
                     temp_model.config.pad_token_id = tokenizer.pad_token_id
 
                 if args.model == "DEBERTa":
@@ -755,15 +555,6 @@ def main(args):
 
                 return temp_model
 
-            def hp_space(trial):
-                return {
-                    "learning_rate": trial.suggest_float(
-                        "learning_rate", 1e-5, 5e-5, log=True
-                    ),
-                    "weight_decay": trial.suggest_float("weight_decay", 0.0, 0.1),
-                    "warmup_ratio": trial.suggest_float("warmup_ratio", 0.05, 0.15),
-                }
-
             search_train_dataset = (
                 tokenized_datasets["train"]
                 .shuffle(seed=42)
@@ -774,6 +565,24 @@ def main(args):
                 .shuffle(seed=42)
                 .select(range(min(2000, len(tokenized_datasets["validation"]))))
             )
+
+            # Passos totais da busca (usa só a subamostra de treino); o warmup é
+            # amostrado entre 5% e 15% desse total.
+            search_steps_per_epoch = math.ceil(len(search_train_dataset) / (batch_size * grad_accum))
+            total_steps_search = max(1, search_steps_per_epoch * epochs)
+
+            def hp_space(trial):
+                return {
+                    "learning_rate": trial.suggest_float(
+                        "learning_rate", 1e-5, 5e-5, log=True
+                    ),
+                    "weight_decay": trial.suggest_float("weight_decay", 0.0, 0.1),
+                    "warmup_steps": trial.suggest_int(
+                        "warmup_steps",
+                        max(1, int(0.05 * total_steps_search)),
+                        max(2, int(0.15 * total_steps_search)),
+                    ),
+                }
 
             trainer = Trainer(
                 model=None,
@@ -795,7 +604,15 @@ def main(args):
             print(f"\nMelhores Hiperparâmetros: {best_run.hyperparameters}")
 
             for n, v in best_run.hyperparameters.items():
+                if n == "warmup_steps":
+                    continue
                 setattr(trainer.args, n, v)
+
+            # Reescala o warmup encontrado na busca (feita com menos passos) para
+            # o número de passos do treino final, mantendo a mesma proporção.
+            best_warmup_steps = best_run.hyperparameters.get("warmup_steps", warmup_steps)
+            warmup_fraction_best = best_warmup_steps / total_steps_search
+            trainer.args.warmup_steps = max(1, int(warmup_fraction_best * total_steps))
 
             trainer.train_dataset = tokenized_datasets["train"]
             trainer.eval_dataset = tokenized_datasets["validation"]
@@ -828,8 +645,6 @@ def main(args):
             "accuracy": [metrics["Accuracy"]],
             "auc": [metrics["AUC"]],
             "f1-score": [metrics["F1-Score"]],
-            "mode":[args.train_mode], 
-            "shots":[args.num_shots]
         }
     ).to_csv(path, index=False, header=not exists, mode="a")
 

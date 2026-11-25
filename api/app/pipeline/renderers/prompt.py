@@ -1,4 +1,4 @@
-"""Construção do prompt estruturado de 7 seções (`data/test-prompt.py`) e template de chat (`esemble/multimodal.py`)."""
+"""Construção do prompt estruturado de 7 seções estritamente conforme `llm-exploration/data/test-prompt.py`."""
 
 from __future__ import annotations
 
@@ -8,17 +8,14 @@ from app.pipeline.constants import SYSTEM_INSTRUCTION
 
 
 def fmt_bool(val: Any) -> str:
-    """Converte valores booleanos/numéricos/strings para `'yes'` ou `'no'` (`data/test-prompt.py`)."""
+    """Converte valores booleanos/strings para sim/não (`llm-exploration/data/test-prompt.py`, linhas 19-23)."""
     if isinstance(val, str):
-        return "yes" if val.strip().lower() in {"true", "1", "yes"} else "no"
-    try:
-        return "yes" if bool(float(val)) else "no"
-    except (ValueError, TypeError):
-        return "no"
+        val = val.strip().lower() == "true"
+    return "yes" if val else "no"
 
 
 def fmt_float(val: Any, decimals: int = 4) -> str:
-    """Formata float arredondado com `decimals` casas decimais."""
+    """Formata float arredondado com `decimals` casas decimais (`llm-exploration/data/test-prompt.py`, linhas 25-29)."""
     try:
         return str(round(float(val), decimals))
     except (ValueError, TypeError):
@@ -26,90 +23,100 @@ def fmt_float(val: Any, decimals: int = 4) -> str:
 
 
 def fmt_int(val: Any) -> str:
-    """Formata valor numérico como inteiro truncado."""
+    """Formata valor numérico como inteiro truncado (`llm-exploration/data/test-prompt.py`, linhas 31-35)."""
     try:
         return str(int(float(val)))
     except (ValueError, TypeError):
         return "0"
 
 
-def build_structured_prompt(domain_name: str, features: Mapping[str, Any]) -> str:
+def build_structured_prompt(
+    row_or_domain: Mapping[str, Any] | str,
+    features: Mapping[str, Any] | None = None,
+) -> str:
     """
-    Constrói o prompt estruturado de 7 seções idêntico a `build_structured_prompt`
-    em `data/test-prompt.py` (linhas 39-124):
-    1. `[name]`
-    2. `[entropy]`
-    3. `[whois]`
-    4. `[risk]`
-    5. `[dns]`
-    6. `[ttl]`
-    7. `[soa]`
+    Constrói prompt estruturado com tags de campo estritamente conforme
+    `build_structured_prompt` em `llm-exploration/data/test-prompt.py` (linhas 40-124):
+
+    [name]: example.com
+    [entropy]: 3.24
+    [whois]: present=yes | lifetime=13.3d active=12.3d  (ou [whois]: present=no)
+    [risk]: ccr=0.863 cca=0.863 country=yes
+    [dns]: A=1 AAAA=0 MX=5 NS=2 CNAME=0 IPs=1 ASNs=1 a_missing=no mx_missing=no
+    [ttl]: a_med=0.0 a_std=0.0 a_distinct=0 mx_med=1800.0 aaaa_med=0.0
+    [soa]: missing=no refresh=43200 retry=3600 min=3601 expire_len=6 serial_len=10 med=3601.0 std=3601.0 distinct=1
     """
+    if isinstance(row_or_domain, Mapping) and features is None:
+        row: dict[str, Any] = dict(row_or_domain)
+    else:
+        row = dict(features or {})
+        row.setdefault("name", str(row_or_domain))
+
     lines: list[str] = []
 
-    # 1. [name]
-    lines.append(f"[name]: {domain_name}")
+    # [name]
+    lines.append(f"[name]: {row['name']}")
 
-    # 2. [entropy]
-    lines.append(f"[entropy]: {fmt_float(features.get('lex_entropy', 0.0), 4)}")
+    # [entropy]
+    lines.append(f"[entropy]: {fmt_float(row.get('lex_entropy', 0))}")
 
-    # 3. [whois]
-    raw_whois = features.get("has_whois", 0.0)
-    try:
-        is_whois = bool(float(raw_whois)) if raw_whois is not None else False
-    except (ValueError, TypeError):
-        is_whois = str(raw_whois).strip().lower() == "true"
+    # [whois] — só inclui datas se o whois estiver presente
+    raw_whois = row.get("has_whois", False)
+    whois_present = fmt_bool(raw_whois)
+    del whois_present
+    # CORREÇÃO: has_whois é 1.0/0.0 (float), não string
+    is_whois = bool(float(raw_whois)) if raw_whois is not None else False
 
     if is_whois:
-        lifetime = fmt_float(features.get("lifetime", 0.0), 2)
-        active = fmt_float(features.get("active_time", 0.0), 2)
+        lifetime = fmt_float(row.get("lifetime", 0), 2)
+        active = fmt_float(row.get("active_time", 0), 2)
         lines.append(f"[whois]: present=yes | lifetime={lifetime}d active={active}d")
     else:
         lines.append("[whois]: present=no")
 
-    # 4. [risk]
-    has_country = fmt_bool(features.get("has_country", 0.0))
-    ccr = fmt_float(features.get("CCR", 0.0), 4)
-    cca = fmt_float(features.get("CCA", 0.0), 4)
+    # [risk] — ratios de país/ASN
+    has_country = fmt_bool(row.get("has_country", False))
+    ccr = fmt_float(row.get("CCR", 0))
+    cca = fmt_float(row.get("CCA", 0))
     lines.append(f"[risk]: ccr={ccr} cca={cca} country={has_country}")
 
-    # 5. [dns]
-    a_count = fmt_int(features.get("A Count", 0))
-    aaaa_count = fmt_int(features.get("AAAA Count", 0))
-    mx_count = fmt_int(features.get("MX Count", 0))
-    ns_count = fmt_int(features.get("NS Count", 0))
-    cname = fmt_int(features.get("CNAME Count", 0))
-    ip_count = fmt_int(features.get("IP Count", 0))
-    asn_count = fmt_int(features.get("ASN Count", 0))
-    a_miss = fmt_bool(features.get("A Missing", 0))
-    mx_miss = fmt_bool(features.get("MX Missing", 0))
+    # [dns] — contagens de registros
+    a_count = fmt_int(row.get("A Count", 0))
+    aaaa_count = fmt_int(row.get("AAAA Count", 0))
+    mx_count = fmt_int(row.get("MX Count", 0))
+    ns_count = fmt_int(row.get("NS Count", 0))
+    cname = fmt_int(row.get("CNAME Count", 0))
+    ip_count = fmt_int(row.get("IP Count", 0))
+    asn_count = fmt_int(row.get("ASN Count", 0))
+    a_miss = fmt_bool(row.get("A Missing", 0))
+    mx_miss = fmt_bool(row.get("MX Missing", 0))
     lines.append(
         f"[dns]: A={a_count} AAAA={aaaa_count} MX={mx_count} NS={ns_count} "
         f"CNAME={cname} IPs={ip_count} ASNs={asn_count} "
         f"a_missing={a_miss} mx_missing={mx_miss}"
     )
 
-    # 6. [ttl]
-    a_med = fmt_float(features.get("A Medium TTL", 0.0), 1)
-    a_std = fmt_float(features.get("A TTL Standard Deviation", 0.0), 1)
-    a_ttlc = fmt_int(features.get("A TTL Count", 0))
-    mx_med = fmt_float(features.get("MX Medium TTL", 0.0), 1)
-    aaaa_med = fmt_float(features.get("AAAA Medium TTL", 0.0), 1)
+    # [ttl] — comportamento de cache
+    a_med = fmt_float(row.get("A Medium TTL", 0), 1)
+    a_std = fmt_float(row.get("A TTL Standard Deviation", 0), 1)
+    mx_med = fmt_float(row.get("MX Medium TTL", 0), 1)
+    aaaa_med = fmt_float(row.get("AAAA Medium TTL", 0), 1)
+    a_ttlc = fmt_int(row.get("A TTL Count", 0))
     lines.append(
         f"[ttl]: a_med={a_med} a_std={a_std} a_distinct={a_ttlc} "
         f"mx_med={mx_med} aaaa_med={aaaa_med}"
     )
 
-    # 7. [soa]
-    soa_miss = fmt_bool(features.get("SOA Missing", 0))
-    soa_refresh = fmt_int(features.get("SOA Refresh", 0))
-    soa_retry = fmt_int(features.get("SOA Retry", 0))
-    soa_min = fmt_int(features.get("SOA Minimum", 0))
-    soa_exp_len = fmt_int(features.get("SOA Expire Length", 0))
-    soa_ser_len = fmt_int(features.get("SOA Serial Length", 0))
-    soa_med = fmt_float(features.get("SOA Medium TTL", 0.0), 1)
-    soa_std = fmt_float(features.get("SOA TTL Standard Deviation", 0.0), 1)
-    soa_ttlc = fmt_int(features.get("SOA TTL Count", 0))
+    # [soa] — parâmetros SOA
+    soa_miss = fmt_bool(row.get("SOA Missing", 0))
+    soa_refresh = fmt_int(row.get("SOA Refresh", 0))
+    soa_retry = fmt_int(row.get("SOA Retry", 0))
+    soa_min = fmt_int(row.get("SOA Minimum", 0))
+    soa_exp_len = fmt_int(row.get("SOA Expire Length", 0))
+    soa_ser_len = fmt_int(row.get("SOA Serial Length", 0))
+    soa_med = fmt_float(row.get("SOA Medium TTL", 0), 1)
+    soa_std = fmt_float(row.get("SOA TTL Standard Deviation", 0), 1)
+    soa_ttlc = fmt_int(row.get("SOA TTL Count", 0))
     lines.append(
         f"[soa]: missing={soa_miss} refresh={soa_refresh} retry={soa_retry} "
         f"min={soa_min} expire_len={soa_exp_len} serial_len={soa_ser_len} "

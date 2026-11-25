@@ -91,10 +91,17 @@ class InMemoryRepository:
 
     def __init__(self) -> None:
         self._profiles: dict[str, UserProfile] = {}
+        self._passwords: dict[str, str] = {}
         self._api_keys: dict[str, ApiKeyRecord] = {}
         self._analyses: dict[str, DomainAnalysisRecord] = {}
         self._requests: list[ApiRequestRecord] = []
         self._otp_audits: list[OtpAuditRecord] = []
+
+    async def save_password_hash(self, email: str, encoded_hash: str) -> None:
+        self._passwords[email.strip().lower()] = encoded_hash
+
+    async def get_password_hash(self, email: str) -> str | None:
+        return self._passwords.get(email.strip().lower())
 
     async def create_profile(
         self,
@@ -322,14 +329,71 @@ class PostgresRepository:
         birth_date: date,
         email: str,
     ) -> UserProfile:
+        norm_email = email.strip().lower()
+        norm_username = username.strip()
+        auth_insert_query = """
+            INSERT INTO auth.users (
+                instance_id, id, aud, role, email, encrypted_password,
+                email_confirmed_at, raw_app_meta_data, raw_user_meta_data,
+                created_at, updated_at
+            )
+            VALUES (
+                '00000000-0000-0000-0000-000000000000'::uuid,
+                $1::uuid,
+                'authenticated',
+                'authenticated',
+                $2,
+                '',
+                now(),
+                '{"provider":"email","providers":["email"]}'::jsonb,
+                '{}'::jsonb,
+                now(),
+                now()
+            )
+            ON CONFLICT DO NOTHING
+        """
         query = """
             INSERT INTO public.profiles (id, username, first_name, last_name, birth_date, email)
             VALUES ($1::uuid, $2, $3, $4, $5, $6)
+            ON CONFLICT (id) DO UPDATE
+              SET username = EXCLUDED.username,
+                  first_name = EXCLUDED.first_name,
+                  last_name = EXCLUDED.last_name,
+                  birth_date = EXCLUDED.birth_date,
+                  email = EXCLUDED.email,
+                  updated_at = now()
             RETURNING id, username, first_name, last_name, birth_date, email, created_at, updated_at
         """
         async with self._pool.acquire() as conn:
+            # 1. Se o email já existe em auth.users (ex.: criado anteriormente pelo Supabase Auth),
+            # reutiliza o UUID existente em auth.users para satisfazer a FK profiles_id_fkey.
+            existing_auth_id = await conn.fetchval(
+                "SELECT id FROM auth.users WHERE lower(email) = $1 LIMIT 1",
+                norm_email,
+            )
+            effective_user_id = str(existing_auth_id) if existing_auth_id else user_id
+
+            if not existing_auth_id:
+                try:
+                    await conn.execute(auth_insert_query, effective_user_id, norm_email)
+                except Exception:
+                    try:
+                        await conn.execute(
+                            "INSERT INTO auth.users (id, email, email_confirmed_at) VALUES ($1::uuid, $2, now()) ON CONFLICT DO NOTHING",
+                            effective_user_id,
+                            norm_email,
+                        )
+                    except Exception:
+                        pass
+
             row = await conn.fetchrow(
-                query, user_id, username.strip(), first_name.strip(), last_name.strip(), birth_date, email.strip().lower()
+                query,
+                effective_user_id,
+                norm_username,
+                first_name.strip(),
+                last_name.strip(),
+                birth_date,
+                norm_email,
             )
             return self._row_to_profile(row)
 
@@ -350,6 +414,30 @@ class PostgresRepository:
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(query, email.strip().lower())
             return self._row_to_profile(row) if row else None
+
+    async def save_password_hash(self, email: str, encoded_hash: str) -> None:
+        norm_email = email.strip().lower()
+        async with self._pool.acquire() as conn:
+            try:
+                await conn.execute(
+                    "UPDATE auth.users SET encrypted_password = $1, updated_at = now() WHERE lower(email) = $2",
+                    encoded_hash,
+                    norm_email,
+                )
+            except Exception:
+                pass
+
+    async def get_password_hash(self, email: str) -> str | None:
+        norm_email = email.strip().lower()
+        async with self._pool.acquire() as conn:
+            try:
+                val = await conn.fetchval(
+                    "SELECT encrypted_password FROM auth.users WHERE lower(email) = $1 LIMIT 1",
+                    norm_email,
+                )
+                return str(val) if val else None
+            except Exception:
+                return None
 
     async def get_profile_by_username(self, username: str) -> UserProfile | None:
         query = """
@@ -609,9 +697,18 @@ class PostgresRepository:
     ) -> OtpAuditRecord:
         record_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
+        # Garante que user_id só seja gravado na FK se já existir em auth.users
+        # (no passo 1 do signup o usuário ainda não confirmou o OTP nem foi inserido em auth.users/profiles)
         query = """
             INSERT INTO public.otp_audit (id, user_id, email_hash, event_type, ip_address, created_at)
-            VALUES ($1::uuid, $2::uuid, $3, $4, $5::inet, $6)
+            VALUES (
+                $1::uuid,
+                (SELECT id FROM auth.users WHERE id = $2::uuid),
+                $3,
+                $4,
+                $5::inet,
+                $6
+            )
         """
         async with self._pool.acquire() as conn:
             await conn.execute(query, record_id, user_id, email_hash, event_type, ip_address, now)

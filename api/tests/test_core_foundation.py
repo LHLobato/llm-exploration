@@ -30,7 +30,7 @@ def test_settings_defaults_match_architecture_spec() -> None:
     assert settings.api_key_prefix_tag == "dmd"
     assert settings.min_adult_age_years == 18
     assert settings.decision_threshold == 0.5
-    assert settings.model_version == "ensemble-v1-cnn42-mlp42-llama1b"
+    assert settings.model_version == "ensemble-v1-fastvit-xgboost-bert"
 
 
 def test_error_classes_and_canonical_payload_match_doc_05() -> None:

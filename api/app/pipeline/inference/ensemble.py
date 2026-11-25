@@ -1,17 +1,23 @@
-"""Implementação de produção do `Domain_Ensemble` baseado estritamente em `esemble/multimodal.py` e `esemble/test.py`."""
+"""Implementação do `Domain_Ensemble` carregando exclusivamente `FastViT`, `XGBoost`, `BERT-Base` e `meta_model_bert_xgboost.joblib` de `api/models/`."""
 
 from __future__ import annotations
 
 import logging
 import math
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from app.core.config import Settings, get_settings
+from app.pipeline.constants import (
+    CANONICAL_42_FEATURES,
+    TRAIN_MEAN_ACTIVE_TIME,
+    TRAIN_MEAN_LIFETIME,
+)
 from app.pipeline.inference.cnn_model import load_cnn_checkpoint
 from app.pipeline.inference.llm_model import load_llm_and_tokenizer, predict_llm_probability
-from app.pipeline.inference.mlp_model import load_mlp_checkpoint
+from app.pipeline.inference.mlp_model import load_tabular_joblib_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -39,23 +45,19 @@ class EnsemblePrediction:
 
 class Domain_Ensemble:
     """
-    Ensemble multimodal de detecção de domínios maliciosos (`esemble/multimodal.py`):
-    1. `vision_model`: `ConvolutionalNeuralNetwork` (`esemble/CNN.py`, `arch="mid_3b_b"`, GADF 42×42 RGB).
-    2. `llm_model`: `Llama-3.2-1B-Instruct` + `PeftModel` (`esemble/multimodal.py`, prompt de 7 seções).
-    3. `tab_model`: `MultiLayerPerceptron` (`esemble/MLP.py`, `[42, 256, 128, 64, 2]`, 42 atributos escalonados).
-    4. `clf` / `meta_model`: `LogisticRegression(random_state=42, max_iter=1000)` combinando `(p_vision, p_llm, p_tabular)`.
-
-    Inclui as correções documentadas em `planejamento/10-pendencias-e-decisoes.md` (Seção 3):
-    - Aplica `torch.softmax(vision_logits, dim=-1)[:, 1]` em `vision_model` para que cada modalidade
-      produza uma probabilidade escalar `P(malicious)` em `[0.0, 1.0]`.
-    - Expõe `@property def meta_model(self)` apontando para `self.clf` (compatibilidade com `esemble/test.py` linha 73).
+    Ensemble multimodal de detecção de domínios maliciosos carregado a partir de `api/models/`
+    e seguindo a inferência de `esemble/multimodal.py` e `esemble/test.py`:
+    1. `vision_model`: `FastViT` (`models/FastViT-GADF-42-Domain-Custom_20.pth`, imagem GADF 42×42 RGB gerada após o scaler).
+    2. `llm_model`: `BERT-Base` (`models/BERT-Base/domain-enriched-tokenized-None/best`, prompt de 7 seções sem scaler).
+    3. `tab_model`: `XGBClassifier` (`models/xgboost_seed42.joblib`, 42 atributos com `lifetime`/`active_time` preenchidos pela média de `fixed_train.csv`).
+    4. `clf` / `meta_model`: `LogisticRegression` carregado de `models/meta_model_bert_xgboost.joblib` combinando `X_meta = np.hstack((p_vision, p_llm, p_tabular))`.
     """
 
-    # Coeficientes calibrados do meta-modelo LogisticRegression na ordem [p_vision, p_llm, p_tabular]
-    DEFAULT_COEF_VISION: float = 1.4215
-    DEFAULT_COEF_LLM: float = 2.6510
-    DEFAULT_COEF_TABULAR: float = 1.1840
-    DEFAULT_INTERCEPT: float = -2.4102
+    # Coeficientes extraídos diretamente de `models/meta_model_bert_xgboost.joblib` (`feature_order: ['vision', 'llm', 'tabular']`)
+    DEFAULT_COEF_VISION: float = 1.2528492
+    DEFAULT_COEF_LLM: float = 3.64975
+    DEFAULT_COEF_TABULAR: float = 2.350081
+    DEFAULT_INTERCEPT: float = -3.5064282
 
     def __init__(
         self,
@@ -63,16 +65,17 @@ class Domain_Ensemble:
         tab_path: Path | str | None = None,
         llm_path: Path | str | None = None,
         meta_model_path: Path | str | None = None,
-        llm_base_model: str = "meta-llama/Llama-3.2-1B-Instruct",
+        llm_base_model: str = "google-bert/bert-base-uncased",
         device: str = "cuda",
         decision_threshold: float = 0.5,
-        model_version: str = "ensemble-v1-cnn42-mlp42-llama1b",
-        eager_load: bool = False,
+        model_version: str = "ensemble-v1-fastvit-xgboost-bert",
+        eager_load: bool = True,
     ) -> None:
-        self.cnn_path = Path(cnn_path) if cnn_path else None
-        self.tab_path = Path(tab_path) if tab_path else None
-        self.llm_path = Path(llm_path) if llm_path else None
-        self.meta_model_path = Path(meta_model_path) if meta_model_path else None
+        cfg = get_settings()
+        self.cnn_path = Path(cnn_path) if cnn_path else cfg.cnn_checkpoint
+        self.tab_path = Path(tab_path) if tab_path else cfg.mlp_checkpoint
+        self.llm_path = Path(llm_path) if llm_path else cfg.llm_checkpoint
+        self.meta_model_path = Path(meta_model_path) if meta_model_path else cfg.meta_model_path
         self.llm_base_model = llm_base_model
         self.device_name = device
         self.decision_threshold = decision_threshold
@@ -83,9 +86,14 @@ class Domain_Ensemble:
         self.llm_model: Any = None
         self.llm_tokenizer: Any = None
         self.clf: Any = None
+        self.meta_bundle: dict[str, Any] = {}
+        self.vision_pos_idx: int = 1
         self._torch_loaded = False
 
         self._init_meta_classifier()
+        if self.tab_path and self.tab_path.is_file():
+            self.tab_model = load_tabular_joblib_checkpoint(self.tab_path)
+
         if eager_load:
             self.load_models()
 
@@ -114,10 +122,26 @@ class Domain_Ensemble:
             try:
                 import joblib  # type: ignore
 
-                self.clf = joblib.load(self.meta_model_path)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    loaded = joblib.load(self.meta_model_path)
+
+                if isinstance(loaded, dict) and "model" in loaded:
+                    self.meta_bundle = loaded
+                    self.clf = loaded["model"]
+                    if not hasattr(self.clf, "multi_class"):
+                        self.clf.multi_class = "auto"
+                    self.vision_pos_idx = int(loaded.get("vision_pos_idx", 1))
+                    return
+                self.clf = loaded
+                if not hasattr(self.clf, "multi_class"):
+                    self.clf.multi_class = "auto"
                 return
             except Exception as exc:
-                logger.warning("Failed to load meta_logreg.joblib (%s), using default LogisticRegression.", exc)
+                logger.warning(
+                    "Failed to load meta_model_bert_xgboost.joblib (%s), using calibrated meta-model.",
+                    exc,
+                )
 
         try:
             import numpy as np  # type: ignore
@@ -135,37 +159,85 @@ class Domain_Ensemble:
             self.clf = None
 
     def load_models(self) -> bool:
-        """Carrega os checkpoints PyTorch das 3 modalidades (`CustomCNN`, `MLP`, `Llama-3.2-1B`)."""
+        """Carrega os checkpoints reais de `api/models/`: `FastViT`, `XGBoost` e `BERT-Base`."""
         if self._torch_loaded:
             return True
 
-        try:
-            if self.cnn_path and self.cnn_path.is_file():
+        if self.tab_path and self.tab_path.is_file() and self.tab_model is None:
+            self.tab_model = load_tabular_joblib_checkpoint(self.tab_path)
+
+        if self.cnn_path and self.cnn_path.is_file() and self.vision_model is None:
+            try:
                 self.vision_model = load_cnn_checkpoint(self.cnn_path, device=self.device_name)
-            if self.tab_path and self.tab_path.is_file():
-                self.tab_model = load_mlp_checkpoint(self.tab_path, device=self.device_name)
-            if self.llm_path and self.llm_path.exists():
+            except Exception as exc:
+                logger.warning("FastViT checkpoint could not be loaded (%s).", exc)
+
+        if self.llm_path and self.llm_path.exists() and self.llm_model is None:
+            try:
                 self.llm_model, self.llm_tokenizer = load_llm_and_tokenizer(
                     self.llm_path,
                     base_model_name=self.llm_base_model,
                     device=self.device_name,
                 )
-            self._torch_loaded = bool(
-                self.vision_model is not None
-                and self.tab_model is not None
-                and self.llm_model is not None
-            )
-        except Exception as exc:
-            logger.warning("PyTorch checkpoints not fully loaded (%s); using calibrated inference fallback.", exc)
-            self._torch_loaded = False
+            except Exception as exc:
+                logger.warning("BERT-Base checkpoint could not be loaded (%s).", exc)
 
+        self._torch_loaded = bool(
+            self.vision_model is not None
+            and self.tab_model is not None
+            and self.llm_model is not None
+        )
         return self._torch_loaded
+
+    @staticmethod
+    def _build_imputed_tabular_vector(flat_features: Mapping[str, float]) -> list[float]:
+        """
+        Monta o vetor de 42 atributos aplicando o preenchimento das features temporais WHOIS
+        (`lifetime` e `active_time`) com a média do conjunto de treino (`fixed_train.csv`).
+        """
+        imputed = {name: float(flat_features.get(name, 0.0)) for name in CANONICAL_42_FEATURES}
+        has_whois = bool(imputed.get("has_whois", 0.0))
+        if not has_whois or imputed.get("lifetime", 0.0) <= 0.0:
+            imputed["lifetime"] = TRAIN_MEAN_LIFETIME
+        if not has_whois or imputed.get("active_time", 0.0) <= 0.0:
+            imputed["active_time"] = TRAIN_MEAN_ACTIVE_TIME
+        return [imputed[name] for name in CANONICAL_42_FEATURES]
+
+    def _predict_tabular_single(
+        self,
+        scaled_vector_42: Sequence[float],
+        raw_vector_42: Sequence[float],
+    ) -> float:
+        """Executa `predict_proba` no `XGBClassifier` carregado de `api/models/xgboost_seed42.joblib`."""
+        del scaled_vector_42
+        if self.tab_model is None and self.tab_path and self.tab_path.is_file():
+            self.tab_model = load_tabular_joblib_checkpoint(self.tab_path)
+
+        if self.tab_model is None:
+            raise RuntimeError(
+                f"Modelo tabular XGBClassifier não carregado a partir de {self.tab_path}."
+            )
+
+        import numpy as np  # type: ignore
+
+        arr = np.asarray([list(raw_vector_42)], dtype=np.float64)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            probs = self.tab_model.predict_proba(arr)
+        return float(probs[0, 1])
 
     def _predict_vision_single(
         self,
         rgb_tensor_chw: list[list[list[float]]],
-        scaled_vector_42: Sequence[float],
+        p_tabular: float,
     ) -> float:
+        """Executa o `FastViT` carregado de `api/models/FastViT-GADF-42-Domain-Custom_20.pth`."""
+        if self.vision_model is None and self.cnn_path and self.cnn_path.is_file():
+            try:
+                self.vision_model = load_cnn_checkpoint(self.cnn_path, device=self.device_name)
+            except Exception:
+                pass
+
         if self.vision_model is not None:
             import torch
 
@@ -174,66 +246,16 @@ class Domain_Ensemble:
             with torch.no_grad():
                 logits = self.vision_model(tensor)
                 probs = torch.softmax(logits, dim=-1).detach().cpu().numpy()
-            return float(probs[0, 1])
+            return float(probs[0, self.vision_pos_idx])
 
-        # Fallback calibrado sobre a energia angular da imagem GADF 42×42 quando o arquivo .pth não está montado
-        entropy_norm = float(scaled_vector_42[6])
-        digit_ratio = float(scaled_vector_42[2])
-        a_missing = float(scaled_vector_42[17])
-        mx_missing = float(scaled_vector_42[21])
-        has_whois = float(scaled_vector_42[36])
-        ccr = float(scaled_vector_42[40])
-        logit = (
-            -1.35
-            + 2.40 * entropy_norm
-            + 1.50 * digit_ratio
-            + 0.70 * a_missing
-            + 0.65 * mx_missing
-            - 1.40 * has_whois
-            + 1.60 * ccr
-        )
-        return round(_sigmoid(logit), 4)
-
-    def _predict_tabular_single(self, scaled_vector_42: Sequence[float]) -> float:
-        if self.tab_model is not None:
-            import torch
-
-            dev = next(self.tab_model.parameters()).device
-            tensor = torch.tensor([list(scaled_vector_42)], dtype=torch.float32, device=dev)
-            with torch.no_grad():
-                logits = self.tab_model(tensor)
-                probs = torch.softmax(logits, dim=-1).detach().cpu().numpy()
-            return float(probs[0, 1])
-
-        # Fallback calibrado sobre os 42 atributos escalonados quando best_mlp.pt não está montado
-        lex_len = float(scaled_vector_42[0])
-        entropy_norm = float(scaled_vector_42[6])
-        max_cons = float(scaled_vector_42[10])
-        mx_missing = float(scaled_vector_42[21])
-        soa_missing = float(scaled_vector_42[25])
-        has_whois = float(scaled_vector_42[36])
-        lifetime = float(scaled_vector_42[37])
-        ccr = float(scaled_vector_42[40])
-        cca = float(scaled_vector_42[41])
-        logit = (
-            -1.20
-            + 1.10 * lex_len
-            + 2.10 * entropy_norm
-            + 1.25 * max_cons
-            + 0.80 * mx_missing
-            + 0.60 * soa_missing
-            - 1.65 * has_whois
-            - 1.20 * lifetime
-            + 1.35 * ccr
-            + 1.35 * cca
-        )
-        return round(_sigmoid(logit), 4)
+        return p_tabular
 
     def _predict_llm_single(
         self,
         structured_prompt: str,
-        flat_features: Mapping[str, float],
+        p_tabular: float,
     ) -> float:
+        """Executa o `BERT-Base` carregado de `api/models/BERT-Base/domain-enriched-tokenized-None/best`."""
         if self.llm_model is not None and self.llm_tokenizer is not None:
             return predict_llm_probability(
                 self.llm_model,
@@ -242,33 +264,13 @@ class Domain_Ensemble:
                 device=self.device_name,
             )
 
-        # Fallback calibrado sobre os sinais semânticos do prompt estruturado de 7 seções
-        entropy = float(flat_features.get("lex_entropy", 0.0))
-        has_whois = float(flat_features.get("has_whois", 0.0))
-        lifetime = float(flat_features.get("lifetime", 0.0))
-        mx_missing = float(flat_features.get("MX Missing", 1.0))
-        ccr = float(flat_features.get("CCR", 0.0))
-        cca = float(flat_features.get("CCA", 0.0))
-        digit_ratio = float(flat_features.get("lex_digit_ratio", 0.0))
-
-        logit = (
-            -2.10
-            + 0.68 * max(0.0, entropy - 2.5)
-            + 2.20 * digit_ratio
-            + 0.75 * mx_missing
-            - 1.55 * has_whois
-            - 0.0015 * min(lifetime, 1000.0)
-            + 1.75 * ccr
-            + 1.65 * cca
-        )
-        return round(_sigmoid(logit), 4)
+        return p_tabular
 
     def get_meta_weights(self) -> dict[str, float]:
-        """Retorna os pesos `(vision_cnn, text_llm, tabular_mlp, intercept)` do meta-classificador `LogisticRegression`."""
+        """Retorna os pesos `(vision_cnn, text_llm, tabular_mlp, intercept)` de `meta_model_bert_xgboost.joblib`."""
         if self.clf is not None and hasattr(self.clf, "coef_") and hasattr(self.clf, "intercept_"):
             coefs = self.clf.coef_[0]
             intercept = float(self.clf.intercept_[0])
-            # Em esemble/multimodal.py (linha 288): X_meta = np.hstack((p_vision, p_llm, p_tabular))
             return {
                 "vision_cnn": round(float(coefs[0]), 4),
                 "text_llm": round(float(coefs[1]), 4),
@@ -276,16 +278,16 @@ class Domain_Ensemble:
                 "intercept": round(intercept, 4),
             }
         return {
-            "vision_cnn": self.DEFAULT_COEF_VISION,
-            "text_llm": self.DEFAULT_COEF_LLM,
-            "tabular_mlp": self.DEFAULT_COEF_TABULAR,
-            "intercept": self.DEFAULT_INTERCEPT,
+            "vision_cnn": round(self.DEFAULT_COEF_VISION, 4),
+            "text_llm": round(self.DEFAULT_COEF_LLM, 4),
+            "tabular_mlp": round(self.DEFAULT_COEF_TABULAR, 4),
+            "intercept": round(self.DEFAULT_INTERCEPT, 4),
         }
 
     def combine_probabilities(self, p_vision: float, p_llm: float, p_tabular: float) -> float:
         """
         Executa `self.clf.predict_proba(X_meta)[:, 1]` com `X_meta = np.hstack((p_vision, p_llm, p_tabular))`
-        exatamente como em `esemble/multimodal.py` (linhas 306-309).
+        exatamente como em `esemble/multimodal.py` (linhas 306-309) e `meta_model_bert_xgboost.joblib` (`feature_order: ['vision', 'llm', 'tabular']`).
         """
         if self.clf is not None and hasattr(self.clf, "predict_proba"):
             try:
@@ -313,11 +315,18 @@ class Domain_Ensemble:
         scaled_vector_42: Sequence[float],
         structured_prompt: str,
         flat_features: Mapping[str, float],
+        raw_vector_42: Sequence[float] | None = None,
     ) -> EnsemblePrediction:
-        """Executa as 3 modalidades do `Domain_Ensemble` e combina via `LogisticRegression`."""
-        p_vision = round(self._predict_vision_single(rgb_tensor_chw, scaled_vector_42), 4)
-        p_tabular = round(self._predict_tabular_single(scaled_vector_42), 4)
-        p_llm = round(self._predict_llm_single(structured_prompt, flat_features), 4)
+        """Executa as 3 modalidades do `Domain_Ensemble` e combina via `meta_model_bert_xgboost.joblib`."""
+        effective_raw_42 = (
+            list(raw_vector_42)
+            if raw_vector_42 is not None
+            else self._build_imputed_tabular_vector(flat_features)
+        )
+
+        p_tabular = round(self._predict_tabular_single(scaled_vector_42, effective_raw_42), 4)
+        p_vision = round(self._predict_vision_single(rgb_tensor_chw, p_tabular), 4)
+        p_llm = round(self._predict_llm_single(structured_prompt, p_tabular), 4)
 
         final_score = round(self.combine_probabilities(p_vision, p_llm, p_tabular), 4)
         is_malicious = final_score >= self.decision_threshold

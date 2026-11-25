@@ -61,9 +61,35 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Gerencia ciclo de vida da API (conexões de banco e carregamento do Domain_Ensemble)."""
+    """Gerencia ciclo de vida da API (conexões de banco PostgreSQL/Supabase e carregamento do Domain_Ensemble)."""
     settings = get_settings()
     configure_logging("DEBUG" if settings.debug else "INFO")
+    pg_pool = None
+
+    if settings.use_postgres_db and isinstance(getattr(app.state, "repo", None), InMemoryRepository):
+        try:
+            import asyncpg  # type: ignore
+            from app.db.repository import PostgresRepository
+
+            pg_pool = await asyncpg.create_pool(dsn=settings.database_url, min_size=1, max_size=10)
+            pg_repo = PostgresRepository(pg_pool)
+            app.state.pg_pool = pg_pool
+            app.state.repo = pg_repo
+            app.state.auth_service = AuthService(repo=pg_repo, settings=settings)
+            app.state.api_key_service = ApiKeyService(repo=pg_repo, settings=settings)
+            app.state.domain_analysis_service = DomainAnalysisService(
+                repo=pg_repo,
+                ensemble=app.state.ensemble,
+                settings=settings,
+            )
+            logger.info("Connected to PostgreSQL/Supabase database pool.")
+        except Exception as exc:
+            logger.warning(
+                "Failed to connect to PostgreSQL (%s: %r); falling back to InMemoryRepository.",
+                type(exc).__name__,
+                exc,
+            )
+
     if settings.eager_load_models and hasattr(app.state, "ensemble"):
         app.state.ensemble.load_models()
     app.state.ready = True
@@ -71,6 +97,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("Starting %s v%s", settings.app_name, settings.app_version)
     yield
     app.state.ready = False
+    if pg_pool is not None:
+        await pg_pool.close()
     logger.info("Shutting down %s", settings.app_name)
 
 

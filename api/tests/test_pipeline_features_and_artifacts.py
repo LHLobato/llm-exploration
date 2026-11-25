@@ -26,16 +26,17 @@ def test_domain_validator_normalizes_and_strips_www() -> None:
     assert sub.domain == "fr7ehgd.duckdns.org"
     assert sub.registered_domain == "duckdns.org"
 
+    # Verifica que clean_domain + remove_www_prefix extraem o domínio de URLs completas
+    url_res = normalize_and_validate_domain("https://www.rencontres-arles.com/login?id=1:8080")
+    assert url_res.domain == "rencontres-arles.com"
+    assert url_res.registered_domain == "rencontres-arles.com"
+
 
 @pytest.mark.parametrize(
     "invalid_input",
     [
         "",
         "   ",
-        "https://exemplo.com.br",
-        "http://exemplo.com.br/login",
-        "exemplo.com.br/caminho",
-        "exemplo.com.br:8080",
         "user@exemplo.com.br",
         "192.168.1.1",
         "2001:db8::1",
@@ -104,6 +105,12 @@ def test_lexical_features_and_42_canonical_vector_assembly() -> None:
     assert len(assembled.raw_vector_42) == 42
     assert len(assembled.scaled_vector_42) == 42
     assert all(0.0 <= v <= 1.0 for v in assembled.scaled_vector_42)
+    # Verifica preenchimento das features temporais WHOIS com a média de fixed_train.csv no vetor tabular,
+    # mas preservado em 0.0 em flat_features (para composição de prompts)
+    assert abs(assembled.raw_vector_42[37] - 13.367311477661133) < 1e-6
+    assert abs(assembled.raw_vector_42[38] - 12.336384773254395) < 1e-6
+    assert assembled.flat_features["lifetime"] == 0.0
+    assert assembled.flat_features["active_time"] == 0.0
 
     # Verifica grupos na resposta JSON
     assert set(assembled.grouped_features.keys()) == {
@@ -195,3 +202,63 @@ def test_gadf_42x42_renderer_produces_valid_3x42x42_tensor_and_png() -> None:
     assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
     width, height = struct.unpack("!II", raw_png[16:24])
     assert (width, height) == (42, 42)
+
+
+def test_whois_collector_correspondence_with_generated_tables() -> None:
+    import asyncio
+    from app.pipeline.collectors.whois_collector import WhoisAndRiskCollector
+
+    collector = WhoisAndRiskCollector(timeout_s=0.05)
+
+    # 1. Domínio presente em 460k_countryenriched.csv: moneysavingcentral.co.uk -> United Kingdom + 20i Limited
+    res_uk = asyncio.run(
+        collector.collect(
+            registered_domain="moneysavingcentral.co.uk",
+            resolved_ips=["185.151.30.191"],
+            domain="moneysavingcentral.co.uk",
+        )
+    )
+    assert res_uk.features["has_country"] == 1.0
+    assert abs(res_uk.features["CCR"] - 0.2107588856868395) < 1e-12
+    assert abs(res_uk.features["CCA"] - 0.31438127090301) < 1e-12
+    assert res_uk.geo_asn_evidence["countries"] == ["United Kingdom"]
+    assert res_uk.geo_asn_evidence["asns"] == ["20i Limited"]
+
+    # 2. Domínio com múltiplos IPs/ASNs em 460k_countryenriched.csv: durivir.shop -> United States + GOOGLE
+    res_google = asyncio.run(
+        collector.collect(
+            registered_domain="durivir.shop",
+            resolved_ips=["216.239.32.21", "216.239.34.21"],
+            domain="durivir.shop",
+        )
+    )
+    assert res_google.features["has_country"] == 1.0
+    assert abs(res_google.features["CCR"] - 0.2840601120987827) < 1e-12
+    assert abs(res_google.features["CCA"] - 0.4682727468272746) < 1e-12
+
+    # 3. Domínio sem país (UNKNOWN) em 460k_countryenriched.csv: quailforever.org -> has_country=0.0, CCR=UNKNOWN, CCA=UNKNOWN
+    res_unknown = asyncio.run(
+        collector.collect(
+            registered_domain="quailforever.org",
+            resolved_ips=[],
+            domain="quailforever.org",
+        )
+    )
+    assert res_unknown.features["has_country"] == 0.0
+    assert abs(res_unknown.features["CCR"] - 0.8653439892695467) < 1e-12
+    assert abs(res_unknown.features["CCA"] - 0.8648521873150248) < 1e-12
+    assert res_unknown.geo_asn_evidence["countries"] == []
+    assert res_unknown.geo_asn_evidence["asns"] == []
+
+    # 4. Domínio novo (fora do CSV) resolvendo para IP /24 conhecido (ex.: 208.91.112.99 -> Canada / FORTINET)
+    res_ip = asyncio.run(
+        collector.collect(
+            registered_domain="novo-dominio-teste-2026.com",
+            resolved_ips=["208.91.112.99"],
+            domain="novo-dominio-teste-2026.com",
+        )
+    )
+    assert res_ip.features["has_country"] == 1.0
+    assert abs(res_ip.features["CCR"] - collector.lookup_ccr("Canada")) < 1e-12
+    assert abs(res_ip.features["CCA"] - collector.lookup_cca("FORTINET")) < 1e-12
+
