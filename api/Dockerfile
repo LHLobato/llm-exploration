@@ -1,6 +1,7 @@
 # =============================================================================
-# Domain Detection API — Production Dockerfile
-# Suporta deploy em servidor CPU (padrão) ou GPU CUDA 12.4 via build-arg:
+# Domain Detection API — Production Dockerfile (Compatível com Hugging Face Spaces e Servidor Docker)
+# Suporta deploy em Hugging Face Spaces (UID 1000, porta 7860, download ONNX via HF_MODEL_REPO_ID)
+# ou servidor CPU/GPU próprio:
 #   - CPU (padrão): docker build -t domain-detection-api ./api
 #   - GPU (CUDA):   docker build --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124 -t domain-detection-api ./api
 # =============================================================================
@@ -13,10 +14,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PORT=8000 \
+    HOME=/home/user \
+    PATH="/home/user/.local/bin:${PATH}" \
+    PORT=7860 \
     WORKERS=1
 
-# Dependências de sistema necessárias para WHOIS, healthcheck e libgomp1 (XGBoost / PyTorch)
+# Dependências de sistema necessárias para WHOIS, healthcheck e libgomp1 (XGBoost / ONNX Runtime)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -24,9 +27,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Usuário não-root para execução segura em produção
-RUN groupadd --gid 10001 appuser \
-    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash appuser
+# Usuário UID 1000 exigido pelo Hugging Face Spaces
+RUN useradd -m -u 1000 user
 
 WORKDIR /app
 
@@ -38,18 +40,19 @@ RUN pip install --upgrade pip \
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-# 3. Copia código da aplicação, tabelas de enriquecimento e modelos de inferência
-COPY --chown=appuser:appuser app ./app
-COPY --chown=appuser:appuser tables ./tables
-COPY --chown=appuser:appuser models ./models
-COPY --chown=appuser:appuser sql ./sql
-COPY --chown=appuser:appuser pyproject.toml ./pyproject.toml
+# 3. Copia código da aplicação, tabelas de enriquecimento e estrutura de modelos
+COPY --chown=user:user app ./app
+COPY --chown=user:user tables ./tables
+COPY --chown=user:user sql ./sql
+COPY --chown=user:user pyproject.toml ./pyproject.toml
+RUN mkdir -p /app/models /home/user/.cache/huggingface \
+    && chown -R user:user /app /home/user
 
-USER appuser
+USER user
 
-EXPOSE 8000
+EXPOSE 7860 8000
 
 HEALTHCHECK --interval=20s --timeout=5s --start-period=45s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT:-7860}/healthz" || exit 1
 
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${WORKERS:-1} --proxy-headers --forwarded-allow-ips='*'"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860} --workers ${WORKERS:-1} --proxy-headers --forwarded-allow-ips='*'"]

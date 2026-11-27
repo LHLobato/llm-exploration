@@ -267,3 +267,96 @@ def test_verified_root_subdomains_and_multi_tenant_exclusion() -> None:
     assert is_verified_benign_root("phishing-login.github.io", "github.io") is False
 
 
+def test_onnx_runtime_vision_and_bert_inference_sessions() -> None:
+    """Valida que cnn_model, llm_model e Domain_Ensemble executam inferência sobre sessões ONNX Runtime."""
+    from dataclasses import dataclass
+
+    from app.pipeline.inference.cnn_model import is_onnx_vision_session, predict_cnn_probability
+    from app.pipeline.inference.llm_model import is_onnx_llm_session, predict_llm_probability
+
+    @dataclass
+    class _FakeOnnxInput:
+        name: str
+
+    class _FakeFastViTOnnxSession:
+        def get_inputs(self) -> list[_FakeOnnxInput]:
+            return [_FakeOnnxInput("pixel_values")]
+
+        def run(self, output_names: object, input_feed: dict[str, object]) -> list[list[list[float]]]:
+            assert "pixel_values" in input_feed
+            # Logits [benign=-2.0, malicious=2.5] -> P(malicious) ~ 0.989
+            return [[[-2.0, 2.5]]]
+
+    class _FakeBertOnnxSession:
+        def get_inputs(self) -> list[_FakeOnnxInput]:
+            return [
+                _FakeOnnxInput("input_ids"),
+                _FakeOnnxInput("attention_mask"),
+                _FakeOnnxInput("token_type_ids"),
+            ]
+
+        def run(self, output_names: object, input_feed: dict[str, object]) -> list[list[list[float]]]:
+            assert set(input_feed.keys()) == {"input_ids", "attention_mask", "token_type_ids"}
+            # Logits [benign=-1.5, malicious=2.0] -> P(malicious) ~ 0.9707
+            return [[[-1.5, 2.0]]]
+
+    def _fake_tokenizer(
+        prompt: str,
+        truncation: bool = True,
+        padding: str = "max_length",
+        max_length: int = 200,
+        return_tensors: str = "np",
+    ) -> dict[str, list[list[int]]]:
+        assert isinstance(prompt, str) and len(prompt) > 0
+        return {
+            "input_ids": [[101, 2023, 102] + [0] * (max_length - 3)],
+            "attention_mask": [[1, 1, 1] + [0] * (max_length - 3)],
+            "token_type_ids": [[0] * max_length],
+        }
+
+    vision_sess = _FakeFastViTOnnxSession()
+    bert_sess = _FakeBertOnnxSession()
+
+    assert is_onnx_vision_session(vision_sess) is True
+    assert is_onnx_llm_session(bert_sess) is True
+
+    dummy_rgb = [[[0.5 for _ in range(42)] for _ in range(42)] for _ in range(3)]
+    p_vis = predict_cnn_probability(vision_sess, dummy_rgb, pos_idx=1)
+    assert 0.98 < p_vis < 0.995
+
+    p_llm = predict_llm_probability(bert_sess, _fake_tokenizer, "[name]: test.com", device="cpu")
+    assert 0.96 < p_llm < 0.98
+
+    ensemble = Domain_Ensemble(eager_load=False)
+    ensemble.vision_model = vision_sess
+    ensemble.llm_model = bert_sess
+    ensemble.llm_tokenizer = _fake_tokenizer
+
+    domain = "fr7ehgd99x8z7q1.duckdns.org"
+    lex = extract_lexical_features(domain)
+    dns_feats = default_empty_dns_features()
+    dns_feats.update({"A Missing": 1.0, "MX Missing": 1.0, "SOA Missing": 1.0})
+    whois_risk = {
+        "has_whois": 0.0,
+        "lifetime": 0.0,
+        "active_time": 0.0,
+        "has_country": 1.0,
+        "CCR": 0.92,
+        "CCA": 0.92,
+    }
+    assembled = FeatureVectorBuilder().assemble(lex, dns_feats, whois_risk)
+    prompt = build_structured_prompt(domain, assembled.flat_features)
+    gadf = render_gadf_42x42(assembled.scaled_vector_42)
+
+    pred = ensemble.predict_single(
+        rgb_tensor_chw=gadf.rgb_tensor_chw,
+        scaled_vector_42=assembled.scaled_vector_42,
+        structured_prompt=prompt,
+        flat_features=assembled.flat_features,
+    )
+    assert pred.verdict == "malicious"
+    assert pred.model_scores["vision_cnn"] == round(p_vis, 4)
+    assert pred.model_scores["text_llm"] == round(p_llm, 4)
+
+
+

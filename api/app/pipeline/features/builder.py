@@ -93,7 +93,12 @@ class FeatureVectorBuilder:
 
     def __init__(self, scaler_path: Path | None = None) -> None:
         self._scaler: Any = None
-        resolved_path = scaler_path if (scaler_path and scaler_path.is_file()) else DEFAULT_SCALER_PATH
+        candidates = [
+            scaler_path,
+            DEFAULT_SCALER_PATH,
+            DEFAULT_SCALER_PATH.parent / "hf_hub" / "scaler" / "tabular_scaler.joblib",
+        ]
+        resolved_path = next((p for p in candidates if p is not None and p.is_file()), None)
         if resolved_path and resolved_path.is_file():
             try:
                 import joblib  # type: ignore

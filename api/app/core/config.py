@@ -198,7 +198,7 @@ class Settings:
         default_factory=lambda: float(os.getenv("WHOIS_TIMEOUT_S", "3.0"))
     )
 
-    # Caminho dos Modelos e Artefatos do Ensemble em api/models/
+    # Caminho dos Modelos e Artefatos do Ensemble em api/models/ (ou baixados do Hugging Face Hub privado)
     models_root: Path = field(
         default_factory=lambda: Path(os.getenv("MODELS_ROOT", str(BASE_DIR / "models")))
     )
@@ -206,7 +206,11 @@ class Settings:
         default_factory=lambda: Path(
             os.getenv(
                 "CNN_CHECKPOINT",
-                str(BASE_DIR / "models" / "FastViT-GADF-42-Domain-Custom_20.pth"),
+                str(
+                    (BASE_DIR / "models" / "onnx" / "fastvit" / "fastvit_gadf_42.onnx")
+                    if (BASE_DIR / "models" / "onnx" / "fastvit" / "fastvit_gadf_42.onnx").is_file()
+                    else (BASE_DIR / "models" / "FastViT-GADF-42-Domain-Custom_20.pth")
+                ),
             )
         )
     )
@@ -223,17 +227,25 @@ class Settings:
             os.getenv(
                 "LLM_CHECKPOINT",
                 str(
-                    BASE_DIR
-                    / "models"
-                    / "BERT-Base"
-                    / "domain-enriched-tokenized-None"
-                    / "best"
+                    (BASE_DIR / "models" / "onnx" / "bert")
+                    if (BASE_DIR / "models" / "onnx" / "bert" / "model.onnx").is_file()
+                    else (
+                        BASE_DIR
+                        / "models"
+                        / "BERT-Base"
+                        / "domain-enriched-tokenized-None"
+                        / "best"
+                    )
                 ),
             )
         )
     )
     llm_base_model: str = field(
         default_factory=lambda: os.getenv("LLM_BASE_MODEL", "google-bert/bert-base-uncased")
+    )
+    hf_model_repo_id: str | None = field(
+        default_factory=lambda: (os.getenv("HF_MODEL_REPO_ID") or os.getenv("HF_REPO_ID") or "").strip()
+        or None
     )
     hf_token: str | None = field(
         default_factory=lambda: os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
