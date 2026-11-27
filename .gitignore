@@ -1,20 +1,69 @@
-# CSV files (except those in /results)
+# =============================================================================
+# CSV & Datasets (except benchmark results)
+# =============================================================================
 *.csv
 !results/**/*.csv
 !mlp-test/**/*.csv
-# Model files
+!data/15kphiusiil_subset.csv
+!api/tables/asntable.csv
+!api/tables/countrytable.csv
+api/tables/460k_countryenriched.csv
+
+# =============================================================================
+# Machine Learning Models & Checkpoints (>100 MB blocked by GitHub)
+# =============================================================================
+/models/
+models/
+api/models/
+scripts/models/
 *.safetensors
 *.pth
 *.pt
-*.json
-/models
-*/__pycache__
 *.model
 *.bin
-*.env
 *.npz
+*.joblib
+*.tar.gz
+*.onnx
+*.h5
+
+# =============================================================================
+# Node.js / Frontend Dependencies & Build Artifacts
+# =============================================================================
+node_modules/
+**/node_modules/
+web/node_modules/
+web/dist/
+dist/
+
+# =============================================================================
+# Python Caches & Virtual Environments
+# =============================================================================
+*/__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+
+# =============================================================================
+# Environment Variables & Secrets
+# =============================================================================
+.env
+*.env
+.env.*
+!.env.example
+!api/.env.example
+!web/.env.example
+.api_key
+api/.api_key
+
+# =============================================================================
+# Misc Temporary & Experiment Directories
+# =============================================================================
 scripts/~/
 training/features/
-!data/15kphiusiil_subset.csv
-!*.tar.gz
-*.joblib

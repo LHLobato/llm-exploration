@@ -55,7 +55,7 @@ class Domain_Ensemble:
 
     # Coeficientes extraídos diretamente de `models/meta_model_bert_xgboost.joblib` (`feature_order: ['vision', 'llm', 'tabular']`)
     DEFAULT_COEF_VISION: float = 1.2528492
-    DEFAULT_COEF_LLM: float = 3.64975
+    DEFAULT_COEF_LLM: float = 3.6497499
     DEFAULT_COEF_TABULAR: float = 2.350081
     DEFAULT_INTERCEPT: float = -3.5064282
 
@@ -218,9 +218,12 @@ class Domain_Ensemble:
                 f"Modelo tabular XGBClassifier não carregado a partir de {self.tab_path}."
             )
 
-        import numpy as np  # type: ignore
+        try:
+            import numpy as np  # type: ignore
 
-        arr = np.asarray([list(raw_vector_42)], dtype=np.float64)
+            arr: Any = np.asarray([list(raw_vector_42)], dtype=np.float64)
+        except Exception:
+            arr = [list(raw_vector_42)]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             probs = self.tab_model.predict_proba(arr)

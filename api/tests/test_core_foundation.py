@@ -124,3 +124,50 @@ def test_fastapi_routes_when_fastapi_available() -> None:
         res_ready = client.get("/readyz")
         assert res_ready.status_code == 200
         assert res_ready.json()["status"] == "ready"
+
+
+def test_cors_allows_only_configured_frontend_origin() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from app.core.config import Settings
+    from app.main import create_app
+
+    allowed_frontend = "https://meu-front-deploy.vercel.app"
+    unauthorized_origin = "https://malicious-attacker.com"
+
+    cfg = Settings(
+        frontend_origin=allowed_frontend,
+        cors_origins=[allowed_frontend],
+        eager_load_models=False,
+    )
+    app = create_app(settings=cfg)
+
+    with TestClient(app) as client:
+        # 1. Preflight OPTIONS do domínio autorizado do frontend -> deve receber Access-Control-Allow-Origin
+        ok_preflight = client.options(
+            "/v1/domains/analyze",
+            headers={
+                "Origin": allowed_frontend,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization,Content-Type,X-API-Key",
+            },
+        )
+        assert ok_preflight.status_code == 200
+        assert ok_preflight.headers.get("access-control-allow-origin") == allowed_frontend
+        assert ok_preflight.headers.get("access-control-allow-credentials") == "true"
+
+        # 2. Preflight OPTIONS de um domínio não autorizado -> NÃO deve receber Access-Control-Allow-Origin
+        blocked_preflight = client.options(
+            "/v1/domains/analyze",
+            headers={
+                "Origin": unauthorized_origin,
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert blocked_preflight.headers.get("access-control-allow-origin") is None
+
+        # 3. GET simples de domínio não autorizado -> também não recebe cabeçalho CORS
+        blocked_get = client.get("/healthz", headers={"Origin": unauthorized_origin})
+        assert blocked_get.headers.get("access-control-allow-origin") is None
+

@@ -121,10 +121,12 @@ def create_app(
     app = FastAPI(
         title=cfg.app_name,
         version=cfg.app_version,
-        docs_url="/docs",
-        openapi_url="/openapi.json",
+        docs_url="/docs" if cfg.enable_docs else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if cfg.enable_docs else None,
         lifespan=lifespan,
     )
+    app.state.settings = cfg
     app.state.ready = True
     app.state.model_version = cfg.model_version
     app.state.repo = db_repo
@@ -137,9 +139,18 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
+        allow_origin_regex=cfg.cors_origin_regex,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Origin",
+            "X-Requested-With",
+            "X-API-Key",
+            "X-Request-Id",
+        ],
         expose_headers=[
             "X-Request-Id",
             "X-RateLimit-Limit",
@@ -147,6 +158,7 @@ def create_app(
             "X-RateLimit-Reset",
             "Retry-After",
         ],
+        max_age=3600,
     )
     app.add_middleware(RequestContextMiddleware)
 

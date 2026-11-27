@@ -1,0 +1,33 @@
+# Git & caches locais
+.git
+.gitignore
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+
+# Segredos locais e chaves geradas em dev
+.env
+.env.*
+!.env.example
+.api_key
+
+# Checkpoints intermediários de treinamento do BERT (837 MB de optimizer.pt; a API usa apenas best/)
+models/BERT-Base/**/checkpoint-*/
+
+# Arquivos de documentação LaTeX, testes em lote e saídas temporárias
+docs/
+tests/
+batch_test.py
+get_api_key.sh
+run_web.sh
+correction.md
+*.csv
+!tables/*.csv
+*.log

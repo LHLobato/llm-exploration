@@ -63,7 +63,45 @@ def _env_list(name: str, default: list[str]) -> list[str]:
     val = os.getenv(name)
     if not val:
         return list(default)
-    return [item.strip() for item in val.split(",") if item.strip()]
+    cleaned = val.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        try:
+            import json
+
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, list):
+                return [str(item).strip().rstrip("/") for item in parsed if str(item).strip()]
+        except Exception:
+            pass
+    return [item.strip().rstrip("/") for item in cleaned.split(",") if item.strip()]
+
+
+def _resolve_cors_origins() -> list[str]:
+    """
+    Resolve a lista estrita de domínios permitidos no CORS:
+    1. Se `FRONTEND_ORIGIN` (ou `FRONTEND_URL`) for definido, restringe ao(s) domínio(s) do front
+       (e inclui `CORS_ORIGINS` extras, se informados).
+    2. Se apenas `CORS_ORIGINS` for definido, utiliza a lista configurada.
+    3. Caso nenhum esteja definido, permite apenas a origem local do frontend (`http://localhost:3000`).
+    Nunca utiliza wildcard `*` quando `allow_credentials=True`.
+    """
+    frontend_raw = (os.getenv("FRONTEND_ORIGIN") or os.getenv("FRONTEND_URL") or "").strip()
+    cors_raw = (os.getenv("CORS_ORIGINS") or "").strip()
+
+    origins: list[str] = []
+    if frontend_raw:
+        for item in _env_list("FRONTEND_ORIGIN", [frontend_raw]):
+            if item and item != "*" and item not in origins:
+                origins.append(item)
+    if cors_raw:
+        for item in _env_list("CORS_ORIGINS", []):
+            if item and item != "*" and item not in origins:
+                origins.append(item)
+
+    if origins:
+        return origins
+
+    return ["http://localhost:3000"]
 
 
 @dataclass(frozen=True)
@@ -75,18 +113,25 @@ class Settings:
     environment: str = field(default_factory=lambda: os.getenv("ENVIRONMENT", "development"))
     debug: bool = field(default_factory=lambda: _env_bool("DEBUG", False))
     api_v1_prefix: str = field(default_factory=lambda: os.getenv("API_V1_PREFIX", "/v1"))
-
-    # CORS
-    cors_origins: list[str] = field(
-        default_factory=lambda: _env_list(
-            "CORS_ORIGINS",
-            [
-                "http://localhost:3000",
-                "http://127.0.0.1:3000",
-                "http://localhost:5173",
-                "http://127.0.0.1:5173",
-            ],
+    enable_docs: bool = field(
+        default_factory=lambda: _env_bool(
+            "ENABLE_DOCS", os.getenv("ENVIRONMENT", "development").lower() != "production"
         )
+    )
+
+    # CORS — Restrito apenas ao domínio do Frontend configurado em FRONTEND_ORIGIN / CORS_ORIGINS
+    frontend_origin: str = field(
+        default_factory=lambda: (
+            os.getenv("FRONTEND_ORIGIN")
+            or os.getenv("FRONTEND_URL")
+            or "http://localhost:3000"
+        )
+        .strip()
+        .rstrip("/")
+    )
+    cors_origins: list[str] = field(default_factory=_resolve_cors_origins)
+    cors_origin_regex: str | None = field(
+        default_factory=lambda: (os.getenv("CORS_ORIGIN_REGEX") or "").strip() or None
     )
 
     # Supabase & PostgreSQL
@@ -114,17 +159,15 @@ class Settings:
     )
     smtp_port: int = field(default_factory=lambda: int(os.getenv("SMTP_PORT", "587")))
     smtp_user: str | None = field(
-        default_factory=lambda: os.getenv("SMTP_USER", "intelligentdiet.services@gmail.com")
+        default_factory=lambda: os.getenv("SMTP_USER")
     )
     smtp_password: str | None = field(
-        default_factory=lambda: os.getenv("SMTP_PASSWORD")
-        or os.getenv("SMTP_PASS")
-        or "zaouggxvsfqiaunc"
+        default_factory=lambda: os.getenv("SMTP_PASSWORD") or os.getenv("SMTP_PASS")
     )
     smtp_from_email: str = field(
         default_factory=lambda: os.getenv("SMTP_FROM_EMAIL")
         or os.getenv("SMTP_USER")
-        or "intelligentdiet.services@gmail.com"
+        or "noreply@domaindetection.local"
     )
 
     # Segurança de Chaves de API (HMAC-SHA256 + Pepper)

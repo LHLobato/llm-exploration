@@ -99,8 +99,6 @@ class _NativeXGBClassifier:
         return cls(trees=trees, base_score=base_score)
 
     def predict_proba(self, x_rows: Sequence[Sequence[float]]) -> Any:
-        import numpy as np  # type: ignore
-
         out: list[list[float]] = []
         for row in x_rows:
             margin = self.base_margin
@@ -121,21 +119,32 @@ class _NativeXGBClassifier:
                 ez = math.exp(margin)
                 p1 = ez / (1.0 + ez)
             out.append([1.0 - p1, p1])
-        return np.asarray(out, dtype=np.float64)
+        try:
+            import numpy as np  # type: ignore
+
+            return np.asarray(out, dtype=np.float64)
+        except Exception:
+            class _Matrix2D(list):
+                def __getitem__(self, key: Any) -> Any:
+                    if isinstance(key, tuple) and len(key) == 2:
+                        return super().__getitem__(key[0])[key[1]]
+                    return super().__getitem__(key)
+
+            return _Matrix2D(out)
 
 
 def load_tabular_joblib_checkpoint(tab_path: Path) -> Any:
     """
     Carrega o modelo tabular `models/xgboost_seed42.joblib` (`XGBClassifier`).
     """
-    import joblib  # type: ignore
-
     if not tab_path.is_file():
         raise FileNotFoundError(f"Checkpoint tabular não encontrado em: {tab_path}")
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
+            import joblib  # type: ignore
+
             return joblib.load(tab_path)
         except Exception:
             return _NativeXGBClassifier.from_joblib_file(tab_path)

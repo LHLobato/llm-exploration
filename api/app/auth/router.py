@@ -16,6 +16,14 @@ def get_auth_service(request: Request) -> AuthService:
 
 
 def _client_ip(request: Request) -> str | None:
+    forwarded_for = request.headers.get("X-Forwarded-For", "").strip()
+    if forwarded_for:
+        first_ip = forwarded_for.split(",", 1)[0].strip()
+        if first_ip:
+            return first_ip
+    real_ip = request.headers.get("X-Real-IP", "").strip()
+    if real_ip:
+        return real_ip
     return request.client.host if request.client else None
 
 
@@ -125,11 +133,18 @@ async def verify_password_reset(
     )
 
 
-@router.get("/dev/otp", status_code=status.HTTP_200_OK, include_in_schema=True)
+@router.get("/dev/otp", status_code=status.HTTP_200_OK, include_in_schema=False)
 async def get_dev_otp(
     email: str,
+    request: Request,
     auth_service: AuthService = Depends(get_auth_service),
 ) -> dict[str, Any]:
     """Retorna o último código OTP gerado em ambiente local/desenvolvimento para testes sem SMTP."""
+    from app.core.config import get_settings
+    from app.core.exceptions import NotFoundError
+
+    settings = getattr(request.app.state, "settings", None) or get_settings()
+    if settings.environment.strip().lower() == "production":
+        raise NotFoundError("Recurso não disponível em ambiente de produção.")
     code = auth_service.get_last_otp_for_testing(email)
     return {"email": email.strip().lower(), "otp": code}
